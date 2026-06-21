@@ -1,0 +1,115 @@
+{
+  "model": "DeepLabV3+",
+  "best_epoch": 8,
+  "selection": "constrained-max-iou",
+  "best_val": {
+    "epoch": 8,
+    "train_loss": 0.742073212146759,
+    "oil_iou": 0.4280412759902712,
+    "oil_recall": 0.5108552782990736,
+    "oil_dice": 0.5994802575905198,
+    "clean_mean_max": 0.06673986826244914,
+    "clean_p95_max": 0.42960144579410553,
+    "clean_frac_high": 0.0,
+    "user_max": 1.680405875958968e-05
+  },
+  "oil_test_iou": 0.2976371184050698,
+  "oil_test_recall": 0.4007471980071784,
+  "oil_test_dice": 0.4587370601280219,
+  "train_time": 1015.1638548374176,
+  "num_parameters": 16602529,
+  "lr": 0.00025,
+  "weight_decay": 0.0001,
+  "lambda_clean": 1.0,
+  "topk_frac": 0.03,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 1.2496638746261597,
+      "oil_iou": 0.3701388656710673,
+      "oil_recall": 0.4340917963588261,
+      "oil_dice": 0.5402939438401821,
+      "clean_mean_max": 0.16118434648495167,
+      "clean_p95_max": 0.7851394176483152,
+      "clean_frac_high": 0.045,
+      "user_max": 0.04697830229997635
+    },
+    {
+      "epoch": 2,
+      "train_loss": 1.110499619325002,
+      "oil_iou": 0.4369793845453277,
+      "oil_recall": 0.6090360922019962,
+      "oil_dice": 0.608191584715868,
+      "clean_mean_max": 0.2309903597008679,
+      "clean_p95_max": 0.9316204816102979,
+      "clean_frac_high": 0.095,
+      "user_max": 2.2697144231642596e-05
+    },
+    {
+      "epoch": 3,
+      "train_loss": 1.0012094777425131,
+      "oil_iou": 0.1547519241454107,
+      "oil_recall": 0.16048763938822422,
+      "oil_dice": 0.26802626765040793,
+      "clean_mean_max": 0.06107182137815025,
+      "clean_p95_max": 0.4670356526970862,
+      "clean_frac_high": 0.005,
+      "user_max": 6.356075573421549e-06
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.9092640169461568,
+      "oil_iou": 0.3911735354127035,
+      "oil_recall": 0.4503896307585056,
+      "oil_dice": 0.5623648314969686,
+      "clean_mean_max": 0.1193466033936403,
+      "clean_p95_max": 0.7573368191719051,
+      "clean_frac_high": 0.04,
+      "user_max": 5.5801633607188705e-06
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.8476030027866364,
+      "oil_iou": 0.37589397379694867,
+      "oil_recall": 0.4222093794377209,
+      "oil_dice": 0.5463996222901144,
+      "clean_mean_max": 0.13403177126113633,
+      "clean_p95_max": 0.8956554561853405,
+      "clean_frac_high": 0.085,
+      "user_max": 2.1323643522919156e-05
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.8060660873254141,
+      "oil_iou": 0.4190519235519433,
+      "oil_recall": 0.5089595469337552,
+      "oil_dice": 0.5906083020599271,
+      "clean_mean_max": 0.10076656937489815,
+      "clean_p95_max": 0.8737812548875805,
+      "clean_frac_high": 0.07,
+      "user_max": 5.240654445515247e-06
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.7826609268188477,
+      "oil_iou": 0.4078450966335154,
+      "oil_recall": 0.4800956730612686,
+      "oil_dice": 0.5793891637777022,
+      "clean_mean_max": 0.044274403147843484,
+      "clean_p95_max": 0.29255733937025025,
+      "clean_frac_high": 0.0,
+      "user_max": 9.745457646204159e-06
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.742073212146759,
+      "oil_iou": 0.4280412759902712,
+      "oil_recall": 0.5108552782990736,
+      "oil_dice": 0.5994802575905198,
+      "clean_mean_max": 0.06673986826244914,
+      "clean_p95_max": 0.42960144579410553,
+      "clean_frac_high": 0.0,
+      "user_max": 1.680405875958968e-05
+    }
+  ]
+}
