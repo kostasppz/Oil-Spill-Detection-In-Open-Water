@@ -1,0 +1,13 @@
+streamlit 
+torch 
+torchvision 
+pillow 
+numpy 
+pandas 
+scipy 
+matplotlib 
+plotly 
+gdown 
+kagglehub 
+starlette 
+tornado
