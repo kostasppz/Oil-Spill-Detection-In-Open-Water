@@ -1,23 +1,9 @@
-### AL ###
-#Template for AL projects for Dynamics 365 Business Central
-#launch.json folder
-.vscode/
-#Cache folder
-.alcache/
-#Symbols folder
-.alpackages/
-#Snapshots folder
-.snapshots/
-#Testing Output folder
-.output/
-#Extension App-file
-*.app
-#Rapid Application Development File
-rad.json
-#Translation Base-file
-*.g.xlf
-#License-files
-*.bclicense
-*.flf
-#Test results file
-TestResults.xml
+# Regenerable training data (re-downloaded from Kaggle on demand)
+data/
+
+# Python caches
+__pycache__/
+*.pyc
+
+# DeepLabV3+ weights are fetched from Google Drive at runtime, not stored in the repo
+saved_models/DeepLabV3plus.pth
