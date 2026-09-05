@@ -1,12 +1,9 @@
 import os
-import zipfile
-import shutil
 import glob
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader, ConcatDataset, Subset, random_split
 from PIL import Image, ImageDraw
-import gdown
 
 try:
     import kagglehub
@@ -15,81 +12,77 @@ except ImportError:
     HAS_KAGGLEHUB = False
 
 
+DEEP_SAR_DATASET = (
+    "bitsandlayers/sar-oil-spill-segmentation-dataset-sos/versions/1"
+)
+DEEP_SAR_SENSORS = ("palsar", "sentinel")
+
+
+def _has_legacy_deep_sar_layout(data_dir):
+    """Return whether an already-downloaded legacy SOS corpus is usable."""
+    required = (
+        os.path.join(data_dir, "images", "train"),
+        os.path.join(data_dir, "masks", "train"),
+        os.path.join(data_dir, "images", "val"),
+        os.path.join(data_dir, "masks", "val"),
+    )
+    return all(
+        os.path.isdir(path) and glob.glob(os.path.join(path, "*.png"))
+        for path in required
+    )
+
+
+def _resolve_deep_sar_root(download_path):
+    """Validate and return the versioned Kaggle SOS dataset root."""
+    candidates = (
+        os.path.join(download_path, "dataset"),
+        download_path,
+    )
+    for root in candidates:
+        required = []
+        for split in ("train", "test"):
+            for sensor in DEEP_SAR_SENSORS:
+                required.extend(
+                    (
+                        os.path.join(root, split, sensor, "image"),
+                        os.path.join(root, split, sensor, "label"),
+                    )
+                )
+        if all(
+            os.path.isdir(path) and glob.glob(os.path.join(path, "*.png"))
+            for path in required
+        ):
+            return root
+    raise RuntimeError(
+        "The Deep-SAR SOS download completed, but its expected version-1 "
+        "train/test image and label directories were not found."
+    )
+
+
 def download_dataset(data_dir="data"):
-    os.makedirs(data_dir, exist_ok=True)
+    """Return a stable local root for the Deep-SAR SOS corpus.
 
-    images_dir = os.path.join(data_dir, "images")
-    masks_dir = os.path.join(data_dir, "masks")
-
-    if os.path.exists(images_dir) and os.path.exists(masks_dir):
-        train_images = os.path.join(images_dir, "train")
-        val_images = os.path.join(images_dir, "val")
-        has_train = os.path.exists(train_images) and len(glob.glob(os.path.join(train_images, "*.png"))) > 0
-        has_val = os.path.exists(val_images) and len(glob.glob(os.path.join(val_images, "*.png"))) > 0
-        if has_train and has_val:
-            return
-        num_images = len(glob.glob(os.path.join(images_dir, "*.png")))
-        if num_images > 0:
-            return
-
-    zip_path = os.path.join(data_dir, "dataset.zip")
-
-    if not os.path.exists(zip_path):
-        gdown.download(
-            id="1YIC1uj8KXiKPUTgqsaYdVIZFm-RIRuFr",
-            output=zip_path,
-            quiet=False,
-            resume=True
+    Existing local copies using the historical ``images``/``masks`` layout
+    remain supported. New installations use the immutable public Kaggle
+    version instead of the former Google Drive file, whose permissions and
+    quota could change independently of the application.
+    """
+    if _has_legacy_deep_sar_layout(data_dir):
+        return os.path.abspath(data_dir)
+    if not HAS_KAGGLEHUB:
+        raise ImportError(
+            "kagglehub is required to download the Deep-SAR SOS dataset. "
+            "Install the training requirements and try again."
         )
-
-    with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-        zip_ref.extractall(data_dir)
-
-    for inner_zip in glob.glob(os.path.join(data_dir, "**", "*.zip"), recursive=True):
-        if inner_zip == zip_path:
-            continue
-        inner_name = os.path.splitext(os.path.basename(inner_zip))[0]
-        extract_to = os.path.join(data_dir, inner_name)
-        os.makedirs(extract_to, exist_ok=True)
-        with zipfile.ZipFile(inner_zip, 'r') as zf:
-            zf.extractall(extract_to)
-        os.remove(inner_zip)
-
-    for root, dirs, files in os.walk(data_dir):
-        if root == data_dir:
-            continue
-        for d in dirs:
-            if d == "images" and os.path.join(data_dir, "images") != os.path.join(root, d):
-                src = os.path.join(root, d)
-                dst = os.path.join(data_dir, "images")
-                if not os.path.exists(dst):
-                    os.rename(src, dst)
-            if d == "masks" and os.path.join(data_dir, "masks") != os.path.join(root, d):
-                src = os.path.join(root, d)
-                dst = os.path.join(data_dir, "masks")
-                if not os.path.exists(dst):
-                    os.rename(src, dst)
-
-    # Flatten accidental double-nesting (e.g. data/images/images/{train,val}),
-    # which the rename loop above skips because data/images already exists.
-    for base in ("images", "masks"):
-        nested = os.path.join(data_dir, base, base)
-        if os.path.isdir(nested):
-            for child in os.listdir(nested):
-                shutil.move(os.path.join(nested, child),
-                            os.path.join(data_dir, base, child))
-            os.rmdir(nested)
-
-    for root, dirs, files in os.walk(data_dir, topdown=False):
-        for d in dirs:
-            if d == "__MACOSX":
-                shutil.rmtree(os.path.join(root, d), ignore_errors=True)
-        for f in files:
-            if f == ".DS_Store":
-                os.remove(os.path.join(root, f))
-
-    if os.path.exists(zip_path):
-        os.remove(zip_path)
+    try:
+        path = kagglehub.dataset_download(DEEP_SAR_DATASET)
+    except Exception as exc:
+        raise RuntimeError(
+            "The public Deep-SAR SOS dataset could not be downloaded from "
+            "Kaggle. Check network access and available temporary storage, "
+            "then retry the run."
+        ) from exc
+    return _resolve_deep_sar_root(path)
 
 
 def download_kaggle_dataset():
@@ -231,16 +224,69 @@ class OilSpillDataset(Dataset):
         return image_tensor, mask_tensor
 
 
+def _deep_sar_datasets(data_dir="data", target_size=64):
+    """Build the official SOS train and holdout datasets.
+
+    The versioned Kaggle mirror preserves the two original sensor domains.
+    They are combined lazily, so files are not copied into a second directory.
+    """
+    root = download_dataset(data_dir)
+    legacy_images = os.path.join(root, "images")
+    if os.path.isdir(legacy_images):
+        train = OilSpillDataset(
+            os.path.join(root, "images", "train"),
+            os.path.join(root, "masks", "train"),
+            target_size=target_size,
+        )
+        holdout = OilSpillDataset(
+            os.path.join(root, "images", "val"),
+            os.path.join(root, "masks", "val"),
+            target_size=target_size,
+        )
+        source_counts = {
+            "legacy_train": len(train),
+            "legacy_holdout": len(holdout),
+        }
+    else:
+        train_sources = [
+            OilSpillDataset(
+                os.path.join(root, "train", sensor, "image"),
+                os.path.join(root, "train", sensor, "label"),
+                target_size=target_size,
+            )
+            for sensor in DEEP_SAR_SENSORS
+        ]
+        holdout_sources = [
+            OilSpillDataset(
+                os.path.join(root, "test", sensor, "image"),
+                os.path.join(root, "test", sensor, "label"),
+                target_size=target_size,
+            )
+            for sensor in DEEP_SAR_SENSORS
+        ]
+        train = ConcatDataset(train_sources)
+        holdout = ConcatDataset(holdout_sources)
+        source_counts = {
+            **{
+                f"{sensor}_train": len(dataset)
+                for sensor, dataset in zip(DEEP_SAR_SENSORS, train_sources)
+            },
+            **{
+                f"{sensor}_holdout": len(dataset)
+                for sensor, dataset in zip(DEEP_SAR_SENSORS, holdout_sources)
+            },
+        }
+    if not len(train) or len(holdout) < 2:
+        raise RuntimeError(
+            "The Deep-SAR SOS dataset has no usable training or holdout pairs."
+        )
+    return train, holdout, source_counts
+
+
 def get_data_loaders(data_dir="data", batch_size=16, target_size=64, max_train=2000, max_val=500):
-    download_dataset(data_dir)
-    
-    train_image_dir = os.path.join(data_dir, "images", "train")
-    train_mask_dir = os.path.join(data_dir, "masks", "train")
-    val_image_dir = os.path.join(data_dir, "images", "val")
-    val_mask_dir = os.path.join(data_dir, "masks", "val")
-    
-    train_full_dataset = OilSpillDataset(train_image_dir, train_mask_dir, target_size=target_size)
-    val_full_dataset = OilSpillDataset(val_image_dir, val_mask_dir, target_size=target_size)
+    train_full_dataset, val_full_dataset, source_counts = _deep_sar_datasets(
+        data_dir=data_dir, target_size=target_size
+    )
     
     if max_train and len(train_full_dataset) > max_train:
         train_dataset, _ = random_split(
@@ -277,7 +323,9 @@ def get_data_loaders(data_dir="data", batch_size=16, target_size=64, max_train=2
     return train_loader, val_loader, test_loader, {
         'train': len(train_dataset),
         'val': len(val_dataset),
-        'test': len(test_dataset)
+        'test': len(test_dataset),
+        'source': DEEP_SAR_DATASET,
+        'source_counts': source_counts,
     }
 
 
@@ -382,20 +430,12 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
                               max_train=2000, max_val=500, num_workers=0,
                               seed=42):
     """Build source-balanced loaders from the SAR, aerial and UAV datasets."""
-    download_dataset(data_dir)
+    deep_sar_train, deep_sar_holdout, deep_sar_counts = _deep_sar_datasets(
+        data_dir=data_dir, target_size=target_size
+    )
     kaggle_root = download_kaggle_dataset()
     uav_root = download_uav_dataset()
 
-    gd_train = OilSpillDataset(
-        os.path.join(data_dir, "images", "train"),
-        os.path.join(data_dir, "masks", "train"),
-        target_size=target_size,
-    )
-    gd_val = OilSpillDataset(
-        os.path.join(data_dir, "images", "val"),
-        os.path.join(data_dir, "masks", "val"),
-        target_size=target_size,
-    )
     kg_train = KaggleOilSpillDataset(
         os.path.join(kaggle_root, "train", "images"),
         os.path.join(kaggle_root, "train", "labels"),
@@ -423,10 +463,10 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
     )
 
     train_base, train_counts = _source_balanced_subset(
-        [gd_train, kg_train, uav_train], max_train, seed
+        [deep_sar_train, kg_train, uav_train], max_train, seed
     )
     val_dataset, val_counts = _source_balanced_subset(
-        [gd_val, uav_valid], max_val, seed + 10
+        [deep_sar_holdout, uav_valid], max_val, seed + 10
     )
     test_dataset, test_counts = _source_balanced_subset(
         [kg_test, uav_test], 200, seed + 20
@@ -448,8 +488,9 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
         'val': len(val_dataset),
         'test': len(test_dataset),
         'sources': {
-            'gdrive_train': len(gd_train),
-            'gdrive_val': len(gd_val),
+            'deep_sar_train': len(deep_sar_train),
+            'deep_sar_holdout': len(deep_sar_holdout),
+            'deep_sar_domains': deep_sar_counts,
             'kaggle_train': len(kg_train),
             'kaggle_test': len(kg_test),
             'uav_train': len(uav_train),
@@ -457,8 +498,8 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
             'uav_test': len(uav_test),
         },
         'selected_sources': {
-            'train': dict(zip(('gdrive', 'kaggle', 'uav'), train_counts)),
-            'val': dict(zip(('gdrive', 'uav'), val_counts)),
+            'train': dict(zip(('deep_sar', 'kaggle', 'uav'), train_counts)),
+            'val': dict(zip(('deep_sar', 'uav'), val_counts)),
             'test': dict(zip(('kaggle', 'uav'), test_counts)),
         },
     }
@@ -622,17 +663,13 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
       oil_test  : held-out oil test, for final IoU guard
     plus `info` describing the realized mix.
     """
-    download_dataset(data_dir)
+    deep_sar_train, deep_sar_holdout, deep_sar_counts = _deep_sar_datasets(
+        data_dir=data_dir, target_size=target_size
+    )
     kaggle_root = download_kaggle_dataset()
     uav_root = download_uav_dataset()
     sea_train_dir, sea_holdout_dir = clean_water_dirs()
 
-    gd_train = OilSpillDataset(
-        os.path.join(data_dir, "images", "train"),
-        os.path.join(data_dir, "masks", "train"), target_size=target_size)
-    gd_val = OilSpillDataset(
-        os.path.join(data_dir, "images", "val"),
-        os.path.join(data_dir, "masks", "val"), target_size=target_size)
     kg_train = KaggleOilSpillDataset(
         os.path.join(kaggle_root, "train", "images"),
         os.path.join(kaggle_root, "train", "labels"), target_size=target_size)
@@ -653,7 +690,7 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
     clean_holdout = CleanWaterDataset(sea_holdout_dir, target_size=target_size)
 
     # Carve a Kaggle validation slice OUT of kg_train so the selection signal
-    # sees all three oil sources (gdrive/Kaggle/UAV); kg_test stays a clean,
+    # sees all three oil sources (Deep-SAR/Kaggle/UAV); kg_test stays a clean,
     # fully-independent final test set.
     kg_val_slice, kg_train_pool = _split_holdout(kg_train, kg_val_holdout, seed + 7)
 
@@ -663,7 +700,7 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
     n_real = n_neg - n_synth
 
     oil_sub, oil_source_counts = _source_balanced_subset(
-        [gd_train, kg_train_pool, uav_train], n_oil, seed
+        [deep_sar_train, kg_train_pool, uav_train], n_oil, seed
     )
     real_sub = _subset(clean_train_full, n_real, seed + 1)
     synth_sub = SyntheticCleanWaterDataset(n_synth, target_size, seed=seed + 1000)
@@ -675,10 +712,12 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
 
     # Source-stratified oil validation: equal cap per source so no single
     # distribution dominates the checkpoint-selection IoU.
-    gd_val_s = _subset(gd_val, oil_val_per_source, seed + 2)
+    deep_sar_val_s = _subset(
+        deep_sar_holdout, oil_val_per_source, seed + 2
+    )
     uav_val_s = _subset(uav_valid, oil_val_per_source, seed + 5)
     kg_val_s = _subset(kg_val_slice, oil_val_per_source, seed + 6)
-    oil_val_sub = ConcatDataset([gd_val_s, uav_val_s, kg_val_s])
+    oil_val_sub = ConcatDataset([deep_sar_val_s, uav_val_s, kg_val_s])
 
     clean_val_sub = _subset(clean_holdout, max_clean_val, seed + 3)
     oil_test_sub = _subset(ConcatDataset([kg_test, uav_test]), max_oil_test, seed + 4)
@@ -697,13 +736,18 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
         "info": {
             "max_train": max_train, "n_oil": n_oil,
             "oil_train_sources": dict(
-                zip(("gdrive", "kaggle", "uav"), oil_source_counts)
+                zip(("deep_sar", "kaggle", "uav"), oil_source_counts)
             ),
+            "deep_sar_source": DEEP_SAR_DATASET,
+            "deep_sar_domains": deep_sar_counts,
             "n_real_neg": n_real, "n_synth_neg": n_synth,
             "neg_frac": neg_frac, "synth_frac": synth_frac,
             "oil_val": len(oil_val_sub),
-            "oil_val_sources": {"gdrive": len(gd_val_s), "uav": len(uav_val_s),
-                                "kaggle": len(kg_val_s)},
+            "oil_val_sources": {
+                "deep_sar": len(deep_sar_val_s),
+                "uav": len(uav_val_s),
+                "kaggle": len(kg_val_s),
+            },
             "clean_val": len(clean_val_sub), "oil_test": len(oil_test_sub),
             "clean_train_available": len(clean_train_full),
             "clean_holdout_available": len(clean_holdout),
@@ -712,17 +756,31 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
 
 
 def get_dataset_stats(data_dir="data"):
-    download_dataset(data_dir)
-    
+    root = download_dataset(data_dir)
     mask_paths = []
-    for split in ["train", "val"]:
-        split_dir = os.path.join(data_dir, "masks", split)
-        if os.path.exists(split_dir):
-            mask_paths.extend(sorted(glob.glob(os.path.join(split_dir, "*.png"))))
-    
+    if os.path.isdir(os.path.join(root, "masks")):
+        for split in ("train", "val"):
+            mask_paths.extend(
+                sorted(
+                    glob.glob(
+                        os.path.join(root, "masks", split, "*.png")
+                    )
+                )
+            )
+    else:
+        for split in ("train", "test"):
+            for sensor in DEEP_SAR_SENSORS:
+                mask_paths.extend(
+                    sorted(
+                        glob.glob(
+                            os.path.join(
+                                root, split, sensor, "label", "*.png"
+                            )
+                        )
+                    )
+                )
     if not mask_paths:
-        mask_dir = os.path.join(data_dir, "masks")
-        mask_paths = sorted(glob.glob(os.path.join(mask_dir, "*.png")))
+        raise RuntimeError("No Deep-SAR segmentation masks were found.")
     
     total_images = len(mask_paths)
     images_with_oil = 0

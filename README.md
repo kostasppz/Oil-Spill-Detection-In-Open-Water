@@ -52,14 +52,14 @@ The training code combines three oil-spill image sources and a separate clean-wa
 
 | Source | Modality | Role |
 |---|---|---|
-| Deep-SAR Oil Spill (SOS) | Sentinel-1/PALSAR SAR tiles | oil segmentation |
+| Deep-SAR Oil Spill (SOS), Kaggle version 1 | Sentinel-1/PALSAR SAR tiles | oil segmentation |
 | `sanikakulk/oil-spill` | mixed aerial imagery | oil segmentation |
 | `youssefahmedd03/oil-spill` | UAV imagery with polygon labels | oil segmentation |
 | `puneet6060/intel-image-classification` sea class | RGB sea photographs | clean-water negatives |
 
 The UAV polygon annotations are rasterised into binary masks. Images and masks are resized with different interpolation rules: bilinear interpolation for imagery and nearest-neighbour interpolation for labels.
 
-The loaders preserve the official train, validation and test partitions where they exist. Source-balanced sampling prevents the largest corpus from dominating a limited training subset. Clean-water photographs and procedural negative examples are added by `train_balanced.py` to reduce false positives on ordinary water scenes.
+The loaders preserve the official train, validation and test partitions where they exist. The Deep-SAR SOS source uses the immutable public Kaggle version instead of a mutable Google Drive link; existing local copies of the historical folder layout remain compatible. Source-balanced sampling prevents the largest corpus from dominating a limited training subset. Clean-water photographs and procedural negative examples are added by `train_balanced.py` to reduce false positives on ordinary water scenes.
 
 Synthetic negatives are supplementary controls, not a replacement for real field data. They model broad variations in water colour, illumination, ripple structure, glint, foam and sensor noise. Final conclusions should therefore be based on independent real-world test imagery.
 
@@ -168,8 +168,9 @@ Create or update the Community Cloud application with these settings:
 No custom command or fixed port is required. Community Cloud installs `requirements.txt` automatically and reads `.streamlit/config.toml` from the repository root.
 
 The inference application does not require Kaggle credentials. Public Kaggle
-datasets are accessed only when the full multi-source retraining option is
-selected.
+datasets are accessed only when a built-in retraining dataset is selected.
+The first Deep-SAR SOS preparation downloads approximately 1.3 GB and then
+reuses KaggleHub's local cache for the lifetime of the deployment container.
 
 ### Enable the Training Studio
 

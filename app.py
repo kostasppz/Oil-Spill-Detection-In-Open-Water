@@ -850,7 +850,7 @@ def page_overview():
         st.markdown("""<div class="stat-card">
         <div class="label">🛰️  SAR Satellite</div>
         <div style='color:#E8EAF0; font-size:1.05rem; font-weight:600; margin-top:6px;'>Deep-SAR Oil Spill (SOS)</div>
-        <div style='color:#8A94A6; font-size:.85rem; margin-top:4px;'>Sentinel-1 SAR · 6,455 train / 1,615 val tiles</div>
+        <div style='color:#8A94A6; font-size:.85rem; margin-top:4px;'>PALSAR + Sentinel-1 · 6,455 train / 1,615 held-out tiles</div>
         <div style='color:#7AB8FF; font-size:.78rem; margin-top:8px;'>Day/night · cloud-penetrating</div>
         </div>""", unsafe_allow_html=True)
     with d2:
@@ -1473,6 +1473,11 @@ def page_retrain():
         test_loader = None
         with st.status("Preparing validated dataset partitions…", expanded=True) as status:
             if dataset_mode == "Full balanced research corpus":
+                status.write(
+                    "Resolving the versioned Deep-SAR, aerial, UAV and "
+                    "clean-water datasets. The first run downloads and caches "
+                    "the public source files."
+                )
                 from dataset import get_balanced_data_loaders
                 from torch.utils.data import ConcatDataset, DataLoader
 
@@ -1498,6 +1503,10 @@ def page_retrain():
                 test_loader = balanced["oil_test"]
                 dataset_summary.update(balanced["info"])
             elif dataset_mode == "Deep-SAR repository corpus":
+                status.write(
+                    "Resolving the versioned public Deep-SAR SOS corpus. "
+                    "The first run downloads approximately 1.3 GB."
+                )
                 from dataset import get_data_loaders
 
                 train_loader, validation_loader, test_loader, split = get_data_loaders(
@@ -2603,8 +2612,9 @@ def page_about():
     st.subheader("Datasets")
     st.markdown(
         """
-        - 🛰️  **Deep-SAR Oil Spill (SOS)** — Sentinel-1 SAR satellite imagery,
-          6,455 train / 1,615 validation tiles (Google Drive distribution).
+        - 🛰️  **Deep-SAR Oil Spill (SOS)** — PALSAR and Sentinel-1 SAR imagery,
+          6,455 train / 1,615 held-out tiles from the versioned public Kaggle
+          distribution.
         - 📡  **Kaggle `sanikakulk/oil-spill`** — mixed-sensor aerial photos,
           1,002 train / 110 test images.
         - 🚁  **Kaggle `youssefahmedd03/oil-spill`** — Roboflow UAV / drone
