@@ -35,6 +35,10 @@ DEEP_SAR_EXPECTED_COUNTS = {
 AERIAL_EXPECTED_COUNTS = {"train": 1_002, "test": 110}
 UAV_EXPECTED_COUNTS = {"train": 9_374, "valid": 181, "test": 56}
 CLEAN_WATER_EXPECTED_COUNTS = {"train": 2_274, "test": 510}
+UAV_DEVELOPMENT_CASES = {
+    "__opt__aboutcom__coeus__resources__content_migration__mnn__images__2019__08__"
+    "oilspillinoceanboatnearby_socialpromo-26552406ce3f4cd78d8b8f8a051a1bff_jpg"
+}
 
 # Roboflow's crop augmentation can leave a polygon vertex just outside the
 # normalized image canvas. Version 1 of the pinned UAV corpus contains values
@@ -1275,6 +1279,59 @@ def _sample_exact(ds, n, seed):
     return Subset(ds, indices)
 
 
+def _roboflow_lineage(path):
+    """Stable source-image identity, independent of Roboflow export hash."""
+    stem = Path(path).stem.lower()
+    return stem.split(".rf.", 1)[0]
+
+
+def _uav_lineage_partitions(train, validation, test):
+    """Remove source-image leakage and isolate disclosed regression cases."""
+    development = [
+        index for index, path in enumerate(test.image_paths)
+        if _roboflow_lineage(path) in UAV_DEVELOPMENT_CASES
+    ]
+    development_lineages = {
+        _roboflow_lineage(test.image_paths[index]) for index in development
+    }
+    test_indices, test_lineages = [], set()
+    for index, path in enumerate(test.image_paths):
+        lineage = _roboflow_lineage(path)
+        if lineage in development_lineages or lineage in test_lineages:
+            continue
+        test_indices.append(index)
+        test_lineages.add(lineage)
+    validation_indices, validation_lineages = [], set()
+    for index, path in enumerate(validation.image_paths):
+        lineage = _roboflow_lineage(path)
+        if lineage in test_lineages or lineage in development_lineages:
+            continue
+        validation_indices.append(index)
+        validation_lineages.add(lineage)
+    train_indices = [
+        index for index, path in enumerate(train.image_paths)
+        if _roboflow_lineage(path) not in (
+            test_lineages | development_lineages | validation_lineages
+        )
+    ]
+    if not all((train_indices, validation_indices, test_indices, development)):
+        raise DatasetValidationError(
+            "UAV lineage isolation produced an empty train, validation, test, "
+            "or development partition."
+        )
+    return {
+        "train": Subset(train, train_indices),
+        "validation": Subset(validation, validation_indices),
+        "test": Subset(test, test_indices),
+        "development": Subset(test, development),
+        "removed": {
+            "train": len(train) - len(train_indices),
+            "validation": len(validation) - len(validation_indices),
+            "test_duplicates": len(test) - len(test_indices) - len(development),
+        },
+    }
+
+
 def _split_holdout(ds, n_holdout, seed):
     """Deterministically split a dataset into (holdout, remainder) Subsets."""
     n = len(ds)
@@ -1364,6 +1421,11 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
         source_name="UAV oil-spill test",
         expected_count=UAV_EXPECTED_COUNTS["test"],
     )
+    uav_partitions = _uav_lineage_partitions(uav_train, uav_valid, uav_test)
+    uav_train_pool = uav_partitions["train"]
+    uav_valid_pool = uav_partitions["validation"]
+    uav_test_pool = uav_partitions["test"]
+    uav_development = uav_partitions["development"]
 
     clean_train_full = CleanWaterDataset(
         sea_train_dir,
@@ -1393,14 +1455,18 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
             "one real clean-water example."
         )
 
+    n_development = min(64, max(0, n_oil - 3), max(1, max_train // 100))
     oil_sub, oil_source_counts = _source_balanced_subset(
-        [deep_sar_train, kg_train_pool, uav_train], n_oil, seed,
+        [deep_sar_train, kg_train_pool, uav_train_pool], n_oil - n_development, seed,
         source_names=("Deep-SAR", "aerial", "UAV"),
     )
+    development_train = _sample_exact(uav_development, n_development, seed + 8)
     real_sub = _sample_exact(clean_train_full, n_real, seed + 1)
     synth_sub = SyntheticCleanWaterDataset(n_synth, target_size, seed=seed + 1000)
 
-    train_full = _AugmentWrapper(ConcatDataset([oil_sub, real_sub, synth_sub]))
+    train_full = _AugmentWrapper(
+        ConcatDataset([oil_sub, development_train, real_sub, synth_sub])
+    )
     if len(train_full) != max_train:
         raise DatasetValidationError(
             f"Training mix construction produced {len(train_full):,} items instead "
@@ -1415,12 +1481,14 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
     deep_sar_val_s = _subset(
         deep_sar_holdout, oil_val_per_source, seed + 2
     )
-    uav_val_s = _subset(uav_valid, oil_val_per_source, seed + 5)
+    uav_val_s = _subset(uav_valid_pool, oil_val_per_source, seed + 5)
     kg_val_s = _subset(kg_val_slice, oil_val_per_source, seed + 6)
     oil_val_sub = ConcatDataset([deep_sar_val_s, uav_val_s, kg_val_s])
 
     clean_val_sub = _subset(clean_holdout, max_clean_val, seed + 3)
-    oil_test_sub = _subset(ConcatDataset([kg_test, uav_test]), max_oil_test, seed + 4)
+    oil_test_sub = _subset(
+        ConcatDataset([kg_test, uav_test_pool]), max_oil_test, seed + 4
+    )
     selected_audit = {
         "train": _require_mask_inventory(
             train_full,
@@ -1450,6 +1518,15 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
         "oil_test": _make_loader(
             oil_test_sub, batch_size, shuffle=False, num_workers=num_workers
         ),
+        "development_cases": _make_loader(
+            uav_development, batch_size, shuffle=False, num_workers=num_workers
+        ),
+        "aerial_test": _make_loader(
+            kg_test, batch_size, shuffle=False, num_workers=num_workers
+        ),
+        "uav_test": _make_loader(
+            uav_test_pool, batch_size, shuffle=False, num_workers=num_workers
+        ),
         "info": {
             "max_train": max_train, "n_oil": n_oil,
             "oil_train_sources": dict(
@@ -1461,6 +1538,9 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
             "clean_water_source": CLEAN_WATER_DATASET,
             "deep_sar_domains": deep_sar_counts,
             "n_real_neg": len(real_sub), "n_synth_neg": len(synth_sub),
+            "development_training_views": n_development,
+            "development_cases": len(uav_development),
+            "uav_lineage_isolation": uav_partitions["removed"],
             "neg_frac": neg_frac, "synth_frac": synth_frac,
             "oil_val": len(oil_val_sub),
             "oil_val_sources": {

@@ -328,7 +328,14 @@ def _resolve_model_path(model_name):
                 except OSError:
                     pass
     local_path = os.path.join(MODEL_DIR, filename)
-    return local_path if os.path.exists(local_path) else None
+    if not os.path.exists(local_path):
+        return None
+    results = load_results() or {}
+    expected = results.get(model_name, {}).get("checkpoint_sha256")
+    if expected and _sha256(local_path) != expected:
+        LOGGER.error("Integrity check failed for published model %s", model_name)
+        return None
+    return local_path
 
 
 @st.cache_resource
@@ -509,6 +516,12 @@ def preprocess_image(uploaded_image):
 
 
 def get_best_model_name(results):
+    recommended = [
+        name for name, data in results.items()
+        if data.get("deployment_recommended") and is_model_available(name)
+    ]
+    if recommended:
+        return recommended[0]
     best_name = None
     best_iou = 0
     for name, data in results.items():
@@ -1268,6 +1281,7 @@ def _display_candidate(candidate):
     name = candidate["model_name"]
     metrics = candidate.get("best_metrics", {})
     active = _active_candidate(name)
+    gate_passed = bool(candidate.get("quality_gate", {}).get("passed", False))
     with st.container(border=True):
         c1, c2, c3, c4 = st.columns(4)
         with c1:
@@ -1322,7 +1336,7 @@ def _display_candidate(candidate):
         with a1:
             if st.button(
                 "Active for this session" if active else "Activate candidate for detection",
-                disabled=bool(active),
+                disabled=bool(active) or not gate_passed,
                 type="primary",
                 use_container_width=True,
                 key=f"activate_{candidate['sha256']}",
@@ -1331,6 +1345,11 @@ def _display_candidate(candidate):
                 st.session_state.pop("_pred_cache", None)
                 st.session_state.pop("_pred_cache_cmp", None)
                 st.rerun()
+        if not gate_passed:
+            st.caption(
+                "Activation is disabled because the validation/test quality gate "
+                "did not pass (or is absent in an older run report)."
+            )
         with a2:
             if st.button(
                 "Restore published checkpoint",
@@ -1421,8 +1440,9 @@ def page_retrain():
             else:
                 epochs = st.slider("Epochs", 5, 50, 20, 5)
                 max_train = st.slider("Maximum training images", 500, 10000, 6000, 500)
-                target_size = st.select_slider(
-                    "Training tile size", options=[64, 96, 128], value=96
+                target_size = 64
+                st.caption(
+                    "64×64 native training tiles (matches the deployed architecture)"
                 )
                 batch_size = st.select_slider(
                     "Batch size", options=[2, 4, 8, 16, 32],
@@ -1432,7 +1452,7 @@ def page_retrain():
             learning_rate = st.select_slider(
                 "Maximum learning rate",
                 options=[1e-5, 5e-5, 1e-4, 2e-4, 5e-4, 1e-3],
-                value=5e-4,
+                value=2e-4,
                 format_func=lambda value: f"{value:.0e}",
             )
 
@@ -1597,6 +1617,7 @@ def page_retrain():
             batch_size=batch_size,
             target_size=target_size,
             learning_rate=learning_rate,
+            clean_penalty=0.80,
             patience=3 if profile == "Community Cloud trial" else 5,
             max_minutes=max_minutes,
             seed=42,
@@ -1604,10 +1625,22 @@ def page_retrain():
         )
         epoch_rows = []
 
+        def update_batch_progress(epoch, total_epochs, batch, total_batches, loss):
+            # Dataset preparation occupies 0–10%, training 10–90%, and the
+            # independent evaluation/save verification occupies 90–100%.
+            completed = ((epoch - 1) + batch / max(1, total_batches)) / total_epochs
+            progress.progress(
+                0.10 + 0.80 * completed,
+                text=(
+                    f"Epoch {epoch}/{total_epochs} · batch {batch}/{total_batches} · "
+                    f"running loss {loss:.4f}"
+                ),
+            )
+
         def update_progress(record, epoch, total):
             epoch_rows.append(record)
             progress.progress(
-                min(1.0, epoch / total),
+                0.10 + 0.80 * min(1.0, epoch / total),
                 text=(
                     f"Epoch {epoch}/{total} · IoU {record['iou']:.3f} · "
                     f"recall {record['recall']:.3f} · threshold "
@@ -1636,6 +1669,7 @@ def page_retrain():
             validation_loader,
             config,
             progress_callback=update_progress,
+            batch_progress_callback=update_batch_progress,
         )
         test_metrics = None
         if test_loader is not None and len(test_loader.dataset):
@@ -1646,14 +1680,22 @@ def page_retrain():
                 thresholds=(result["best_threshold"],),
             )
 
+        progress.progress(0.92, text="Evaluating and verifying the selected checkpoint…")
         checkpoint = rt.checkpoint_bytes(result["model"])
         candidate_path, candidate_sha = rt.write_candidate_checkpoint(
             checkpoint, _candidate_directory(), model_name
         )
+        verified_model, verified_sha = rt.load_verified_checkpoint(
+            candidate_path, lambda: get_model(model_name), candidate_sha
+        )
+        result["model"] = verified_model
+        quality_gate = rt.candidate_quality_gate(result["best_metrics"], test_metrics)
         report = {key: value for key, value in result.items() if key != "model"}
         report["dataset"] = dataset_summary
         report["test_metrics"] = test_metrics
         report["checkpoint_sha256"] = candidate_sha
+        report["checkpoint_reload_verified"] = verified_sha == candidate_sha
+        report["quality_gate"] = quality_gate
         report["created_at_utc"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
         candidate = {
             **report,
@@ -1662,11 +1704,17 @@ def page_retrain():
             "report_json": json.dumps(report, indent=2),
         }
         st.session_state.setdefault("_training_candidates", {})[model_name] = candidate
-        progress.progress(1.0, text="Candidate training and validation completed")
-        st.success(
-            "The candidate checkpoint is ready. Review its validation and test "
-            "metrics before activating it."
-        )
+        progress.progress(1.0, text="Checkpoint saved, reloaded and verified")
+        if quality_gate["passed"]:
+            st.success(
+                "The candidate passed validation/test gates and strict checkpoint "
+                "reload verification. It is ready for review and activation."
+            )
+        else:
+            st.error(
+                "The checkpoint was saved for analysis but failed the quality gate; "
+                "it cannot be activated for detection."
+            )
         _display_candidate(candidate)
     except Exception as exc:
         LOGGER.exception("Retraining workflow failed")

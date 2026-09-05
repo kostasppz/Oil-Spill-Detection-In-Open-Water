@@ -44,7 +44,9 @@ Uploaded images are processed in memory. The application does not persist them t
 | DeepLabV3+ | ResNet-style backbone and atrous spatial pyramid pooling | 16,602,529 |
 | Hybrid CNN–Transformer | CNN encoder–decoder with global attention at the bottleneck | 1,068,625 |
 
-All published checkpoints accept three-channel inputs and currently operate at 64 × 64 pixels. The hybrid model interpolates its learned positional grid when experiments use 96 × 96 or 128 × 128 tiles; the stored 64 × 64 checkpoint remains backward compatible.
+All published checkpoints accept three-channel inputs and operate at their native
+64 × 64 resolution. Retraining is fixed to this resolution so the learned
+positional representation and deployment input remain identical.
 
 ## Data sources
 
@@ -65,7 +67,14 @@ and polygons with no visible area still fail validation. Images and masks are
 resized with different interpolation rules: bilinear interpolation for imagery
 and nearest-neighbour interpolation for labels.
 
-The loaders preserve the official train, validation and test partitions where they exist. The Deep-SAR SOS source uses the immutable public Kaggle version instead of a mutable Google Drive link; existing local copies of the historical folder layout remain compatible. Source-balanced sampling prevents the largest corpus from dominating a limited training subset. Clean-water photographs and procedural negative examples are added by `train_balanced.py` to reduce false positives on ordinary water scenes.
+The loaders preserve official partitions and additionally isolate Roboflow source
+lineages: when augmented exports of one photograph occur in several splits, the
+test split takes priority, followed by validation and then training. In the pinned
+UAV version this removes 1,508 overlapping training exports, 24 overlapping
+validation exports and two duplicate test exports. The reported boat-and-slick
+photograph is disclosed as one development regression case, removed from the
+independent test set and represented by 60 augmented training views in the
+6,000-image profile. It must therefore never be quoted as independent evidence.
 
 Before constructing any loader, the built-in pipeline now checks the exact file
 count for each pinned source, requires a one-to-one image/label manifest, verifies
@@ -95,9 +104,12 @@ The current pipeline includes:
 - gradient clipping;
 - early stopping;
 - best-checkpoint restoration before test evaluation;
+- live per-batch and per-epoch progress in the Streamlit Training Studio;
 - validation-only threshold calibration that balances IoU, recall and
   clean-image false alarms;
-- fixed random seeds for reproducible sampling.
+- atomic checkpoint writing, SHA-256 verification, strict reload and smoke inference;
+- a fail-closed validation/test quality gate before candidate activation;
+- fixed random seeds for reproducible sampling;
 - fail-closed dataset preflight validation before optimization.
 
 The test partition is used only after checkpoint selection. It must not be used to choose an epoch, tune a threshold or select hyperparameters.
@@ -110,7 +122,13 @@ The repository contains the metrics associated with the published checkpoints. T
 |---|---:|---:|---:|---:|---:|
 | CNN | 0.819 | 0.365 | 0.535 | 0.552 | 0.519 |
 | DeepLabV3+ | 0.816 | 0.419 | 0.590 | 0.533 | 0.660 |
-| Hybrid CNN–Transformer | 0.831 | 0.448 | 0.619 | 0.565 | 0.685 |
+| Hybrid CNN–Transformer (lineage-disjoint v3) | 0.760 | 0.322 | 0.487 | 0.418 | 0.583 |
+
+The hybrid checkpoint uses a validation-calibrated operating threshold of 0.30.
+On the disclosed development photograph it now produces a confirmed-oil result
+(peak probability 0.831, IoU 0.575 and pixel recall 0.661). The independent test
+contains 163 oil images and excludes that photograph. Results are research
+evidence, not a guarantee of detection in every location or operating condition.
 
 IoU and Dice describe segmentation overlap. Precision measures how much predicted oil is correct, while recall measures how much labelled oil is recovered. Pixel accuracy is included for completeness but can appear optimistic when background pixels dominate an image.
 

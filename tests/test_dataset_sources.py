@@ -205,6 +205,38 @@ def test_uav_dataset_rejects_polygon_entirely_outside_canvas(tmp_path):
         dataset.UAVOilSpillDataset(images, labels)
 
 
+def test_uav_lineages_are_disjoint_and_development_case_isolated():
+    class Source:
+        def __init__(self, paths):
+            self.image_paths = paths
+
+        def __len__(self):
+            return len(self.image_paths)
+
+        def __getitem__(self, index):
+            return index
+
+    development = next(iter(dataset.UAV_DEVELOPMENT_CASES))
+    train = Source(["a.rf.1.jpg", "train-only.rf.2.jpg"])
+    validation = Source(["a.rf.3.jpg", "valid-only.rf.4.jpg"])
+    test = Source([
+        "a.rf.5.jpg",
+        "a.rf.6.jpg",
+        "test-only.rf.7.jpg",
+        f"{development}.rf.9737.jpg",
+    ])
+
+    partitions = dataset._uav_lineage_partitions(train, validation, test)
+
+    assert len(partitions["train"]) == 1
+    assert len(partitions["validation"]) == 1
+    assert len(partitions["test"]) == 2
+    assert len(partitions["development"]) == 1
+    assert partitions["removed"] == {
+        "train": 1, "validation": 1, "test_duplicates": 1
+    }
+
+
 def test_clean_water_dataset_rejects_empty_directory(tmp_path):
     empty = tmp_path / "sea"
     empty.mkdir()
@@ -315,7 +347,7 @@ def test_balanced_loader_runs_complete_preflight_and_preserves_mix(
             _write_uav_pair(
                 uav_root / split / "images",
                 uav_root / split / "labels",
-                name=f"sample_{index}",
+                name=f"{split}_sample_{index}",
                 label=polygon,
             )
 
@@ -343,6 +375,7 @@ def test_balanced_loader_runs_complete_preflight_and_preserves_mix(
     monkeypatch.setattr(
         dataset, "UAV_EXPECTED_COUNTS", {"train": 3, "valid": 2, "test": 2}
     )
+    monkeypatch.setattr(dataset, "UAV_DEVELOPMENT_CASES", {"test_sample_0"})
     monkeypatch.setattr(
         dataset, "CLEAN_WATER_EXPECTED_COUNTS", {"train": 2, "test": 2}
     )

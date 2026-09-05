@@ -182,3 +182,41 @@ def test_candidate_training_rejects_empty_loaders():
         rt.train_candidate(
             _TinySegmenter(), empty, populated, config, device=torch.device("cpu")
         )
+
+
+def test_training_reports_batch_progress():
+    images = torch.rand(4, 3, 16, 16)
+    masks = torch.zeros(4, 1, 16, 16)
+    masks[:2, :, 3:10, 3:10] = 1.0
+    loader = DataLoader(TensorDataset(images, masks), batch_size=2)
+    updates = []
+    result = rt.train_candidate(
+        _TinySegmenter(), loader, loader,
+        rt.TrainingConfig(model_name="tiny", epochs=1, patience=0, use_amp=False),
+        batch_progress_callback=lambda *values: updates.append(values),
+        device=torch.device("cpu"),
+    )
+
+    assert len(updates) == len(loader)
+    assert updates[-1][2:4] == (len(loader), len(loader))
+    assert result["confirmation_threshold"] == result["best_threshold"]
+
+
+def test_checkpoint_is_atomic_and_strictly_reloadable(tmp_path):
+    model = _TinySegmenter().eval()
+    payload = rt.checkpoint_bytes(model)
+    path, digest = rt.write_candidate_checkpoint(payload, tmp_path, "tiny")
+    loaded, verified_digest = rt.load_verified_checkpoint(
+        path, _TinySegmenter, expected_sha256=digest
+    )
+
+    assert verified_digest == digest
+    assert path.is_file()
+    assert not list(tmp_path.glob("*.tmp"))
+    assert set(loaded.state_dict()) == set(model.state_dict())
+
+
+def test_quality_gate_fails_closed_on_weak_independent_test():
+    validation = {"iou": 0.45, "recall": 0.80}
+    weak_test = {"iou": 0.12, "recall": 0.70}
+    assert rt.candidate_quality_gate(validation, weak_test)["passed"] is False

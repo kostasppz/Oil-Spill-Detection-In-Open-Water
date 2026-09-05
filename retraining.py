@@ -39,11 +39,11 @@ class TrainingConfig:
     epochs: int = 5
     batch_size: int = 8
     target_size: int = 64
-    learning_rate: float = 5e-4
+    learning_rate: float = 2e-4
     weight_decay: float = 1e-4
     patience: int = 3
     grad_clip: float = 1.0
-    clean_penalty: float = 0.35
+    clean_penalty: float = 0.80
     boundary_weight: float = 0.10
     max_minutes: int = 12
     seed: int = 42
@@ -544,6 +544,7 @@ def train_candidate(
     validation_loader,
     config: TrainingConfig,
     progress_callback=None,
+    batch_progress_callback=None,
     device=None,
 ):
     """Train and restore the best validation-selected candidate checkpoint."""
@@ -597,9 +598,15 @@ def train_candidate(
         model.train()
         running_loss = 0.0
         batches = 0
-        for images, masks in train_loader:
+        for batch_index, (images, masks) in enumerate(train_loader, start=1):
             images = images.to(device, non_blocking=True)
             masks = masks.to(device, non_blocking=True)
+            if images.ndim != 4 or masks.ndim != 4 or images.shape[0] != masks.shape[0]:
+                raise RuntimeError("Training stopped because a batch has invalid dimensions.")
+            if not bool(torch.isfinite(images).all() and torch.isfinite(masks).all()):
+                raise RuntimeError("Training stopped because a batch contains non-finite values.")
+            if float(masks.min()) < 0.0 or float(masks.max()) > 1.0:
+                raise RuntimeError("Training masks must contain values in [0, 1].")
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(
                 device_type=device.type,
@@ -623,6 +630,14 @@ def train_candidate(
             scheduler.step()
             running_loss += float(loss.detach().cpu())
             batches += 1
+            if batch_progress_callback is not None:
+                batch_progress_callback(
+                    epoch, config.epochs, batch_index, steps_per_epoch,
+                    running_loss / batches,
+                )
+            if config.max_minutes and (time.monotonic() - started) / 60.0 >= config.max_minutes:
+                stop_reason = "time_limit"
+                break
 
         if batches == 0:
             raise RuntimeError("Training loader produced no batches.")
@@ -668,9 +683,8 @@ def train_candidate(
         "model_name": config.model_name,
         "best_epoch": best_epoch,
         "best_threshold": float(best_threshold),
-        "confirmation_threshold": float(
-            min(0.90, max(0.65, best_threshold + 0.15))
-        ),
+        # Inference must use the operating point selected on validation data.
+        "confirmation_threshold": float(best_threshold),
         "best_metrics": best_metrics or {},
         "history": history,
         "epochs_completed": len(history),
@@ -696,7 +710,55 @@ def write_candidate_checkpoint(payload: bytes, directory: str | Path, model_name
     safe_name = model_name.replace("+", "plus").replace(" ", "_") + ".pth"
     final_path = directory / safe_name
     temporary = directory / f".{safe_name}.{os.getpid()}.tmp"
-    temporary.write_bytes(payload)
-    os.replace(temporary, final_path)
     digest = hashlib.sha256(payload).hexdigest()
+    try:
+        with temporary.open("wb") as handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, final_path)
+        directory_fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(directory_fd)
+        finally:
+            os.close(directory_fd)
+    finally:
+        temporary.unlink(missing_ok=True)
+    if hashlib.sha256(final_path.read_bytes()).hexdigest() != digest:
+        raise IOError("Checkpoint verification failed after atomic save.")
     return final_path, digest
+
+
+def load_verified_checkpoint(path, model_factory, expected_sha256=None):
+    """Strictly reload a checkpoint and smoke-test its inference output."""
+    path = Path(path)
+    payload = path.read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    if expected_sha256 and digest != expected_sha256:
+        raise IOError("Saved checkpoint SHA-256 does not match the serialized model.")
+    state = torch.load(BytesIO(payload), map_location="cpu", weights_only=True)
+    if not isinstance(state, dict) or not state:
+        raise ValueError("Checkpoint does not contain a model state dictionary.")
+    if any(not bool(torch.isfinite(value).all()) for value in state.values() if torch.is_tensor(value)):
+        raise ValueError("Checkpoint contains non-finite model parameters.")
+    model = model_factory().cpu().eval()
+    model.load_state_dict(state, strict=True)
+    with torch.inference_mode():
+        output = model(torch.zeros(1, 3, 64, 64))
+    if output.shape != (1, 1, 64, 64) or not bool(torch.isfinite(output).all()):
+        raise ValueError("Reloaded checkpoint failed the inference smoke test.")
+    return model, digest
+
+
+def candidate_quality_gate(validation_metrics, test_metrics=None):
+    """Fail closed unless a candidate has useful overlap and oil recall."""
+    checks = {
+        "validation_iou": float(validation_metrics.get("iou", 0.0)) >= 0.20,
+        "validation_recall": float(validation_metrics.get("recall", 0.0)) >= 0.50,
+    }
+    if test_metrics is not None:
+        checks.update({
+            "test_iou": float(test_metrics.get("iou", 0.0)) >= 0.20,
+            "test_recall": float(test_metrics.get("recall", 0.0)) >= 0.50,
+        })
+    return {"passed": all(checks.values()), "checks": checks}

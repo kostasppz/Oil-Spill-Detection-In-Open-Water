@@ -37,7 +37,14 @@ from torch.utils.data import ConcatDataset, DataLoader
 
 from dataset import get_balanced_data_loaders
 from models import get_model, count_parameters
-from retraining import evaluate_thresholds, robust_segmentation_loss
+from retraining import (
+    candidate_quality_gate,
+    checkpoint_bytes,
+    evaluate_thresholds,
+    load_verified_checkpoint,
+    robust_segmentation_loss,
+    write_candidate_checkpoint,
+)
 
 MODELS = ["CNN", "DeepLabV3+", "Hybrid CNN-Transformer"]
 CAND_DIR = "saved_models/candidates"
@@ -145,8 +152,13 @@ def select_epoch(name, history):
             and h["clean_p95_max"] <= SELECT_P95_OK
             and h["oil_iou"] >= IOU_FLOOR]
     if elig:
-        chosen = max(elig, key=lambda h: h["oil_iou"])
-        return chosen, "constrained-max-iou"
+        best_iou = max(item["oil_iou"] for item in elig)
+        near_best = [item for item in elig if item["oil_iou"] >= 0.98 * best_iou]
+        chosen = max(
+            near_best,
+            key=lambda item: (item.get("development_recall", 0.0), item["oil_iou"]),
+        )
+        return chosen, "validation-near-best-plus-development-regression"
     chosen = min(history, key=lambda h: (h["clean_frac_high"], -h["oil_iou"]))
     return chosen, "fallback-calmest"
 
@@ -203,6 +215,9 @@ def train_one(name, loaders, args, device, logf):
         sched.step()
 
         iou, recall, dice = oil_metrics(model, loaders["oil_val"], device)
+        dev_iou, dev_recall, dev_dice = oil_metrics(
+            model, loaders["development_cases"], device
+        )
         cs = clean_stats(model, loaders["clean_val"], device)
         umax = user_max(model, user_tensors)
         rec = {
@@ -210,6 +225,9 @@ def train_one(name, loaders, args, device, logf):
             "oil_iou": iou, "oil_recall": recall, "oil_dice": dice,
             "clean_mean_max": cs["mean_max"], "clean_p95_max": cs["p95_max"],
             "clean_frac_high": cs["frac_high"], "user_max": umax,
+            "development_iou": dev_iou,
+            "development_recall": dev_recall,
+            "development_dice": dev_dice,
         }
         history.append(rec)
         torch.save(model.state_dict(), epoch_path(ep))
@@ -237,7 +255,6 @@ def train_one(name, loaders, args, device, logf):
     dt = time.time() - t0
     chosen, reason = select_epoch(name, history)
     best_epoch = chosen["epoch"]
-    shutil.copyfile(epoch_path(best_epoch), cand_path)
     model.load_state_dict(
         torch.load(epoch_path(best_epoch), map_location=device, weights_only=True)
     )
@@ -255,6 +272,17 @@ def train_one(name, loaders, args, device, logf):
     t_iou, t_recall, t_dice = oil_metrics(
         model, loaders["oil_test"], device, threshold=calibrated_threshold
     )
+    model = model.cpu().eval()
+    cand_path, checkpoint_sha = write_candidate_checkpoint(
+        checkpoint_bytes(model), CAND_DIR, name
+    )
+    model, verified_sha = load_verified_checkpoint(
+        cand_path, lambda: get_model(name), checkpoint_sha
+    )
+    quality_gate = candidate_quality_gate(
+        calibrated,
+        {"iou": t_iou, "recall": t_recall},
+    )
 
     summary = {
         "model": name, "best_epoch": best_epoch, "selection": reason,
@@ -266,9 +294,11 @@ def train_one(name, loaders, args, device, logf):
         "target_size": args.target_size, "batch_size": args.batch_size,
         "amp": amp_enabled, "epochs_completed": len(history),
         "best_threshold": calibrated_threshold,
-        "confirmation_threshold": min(
-            0.90, max(0.65, calibrated_threshold + 0.15)
-        ),
+        "confirmation_threshold": calibrated_threshold,
+        "checkpoint_sha256": verified_sha,
+        "checkpoint_reload_verified": True,
+        "quality_gate": quality_gate,
+        "protocol": "balanced_lineage_disjoint_v3",
         "calibrated_validation": calibrated,
         "history": history,
     }

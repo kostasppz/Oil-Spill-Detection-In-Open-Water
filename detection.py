@@ -511,12 +511,14 @@ def decide_detection(
     prob_small = np.asarray(prob_small, dtype=np.float32)
     prob_full = np.asarray(prob_full, dtype=np.float32)
 
+    calibrated = confirmation_threshold is not None
     hiconf_cutoff = float(
         HICONF_CUTOFF if confirmation_threshold is None else confirmation_threshold
     )
-    hiconf_cutoff = min(0.95, max(CANDIDATE_FLOOR, hiconf_cutoff))
-    candidate_threshold = max(float(user_threshold), CANDIDATE_FLOOR)
-    candidate_mask = clean_mask(prob_full > candidate_threshold)
+    operating_floor = 0.30 if calibrated else CANDIDATE_FLOOR
+    hiconf_cutoff = min(0.95, max(operating_floor, hiconf_cutoff))
+    candidate_threshold = max(float(user_threshold), operating_floor)
+    candidate_mask = clean_mask(prob_full >= candidate_threshold)
     candidate_cov = float(candidate_mask.mean())
 
     # Decisive, model-native high-confidence signal (NOT display-refined).
@@ -546,7 +548,7 @@ def decide_detection(
         # if display-time smoothing still drops the peak below it, fall back to
         # the native high-confidence region upscaled to display resolution.
         confirmed_threshold = min(candidate_threshold, hiconf_cutoff)
-        mask = clean_mask(prob_full > confirmed_threshold)
+        mask = clean_mask(prob_full >= confirmed_threshold)
         if not mask.any():
             mask = _upscale_mask(hiconf_mask, prob_full.shape)
         reason = (f"Decisive high-confidence oil signature "
