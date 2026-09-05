@@ -1,0 +1,8 @@
+streamlit==1.61.0
+pillow==12.3.0
+numpy==2.5.1
+pandas==3.0.5
+scipy==1.18.0
+matplotlib==3.11.1
+plotly==6.9.0
+gdown==6.1.0

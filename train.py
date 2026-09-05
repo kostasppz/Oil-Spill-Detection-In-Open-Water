@@ -4,6 +4,8 @@ matplotlib.use('Agg')
 import os
 import json
 import time
+import random
+import argparse
 import numpy as np
 import torch
 import torch.nn as nn
@@ -24,12 +26,28 @@ def _bce_dice_loss(pred, target, smooth=1.0):
     return bce + dice.mean()
 
 
-def train_model(model, train_loader, val_loader, model_name, epochs=15, lr=0.001):
+def train_model(
+    model,
+    train_loader,
+    val_loader,
+    model_name,
+    epochs=15,
+    lr=0.001,
+    weight_decay=1e-4,
+    patience=5,
+    min_delta=1e-4,
+    use_amp=True,
+    grad_clip=1.0,
+):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model = model.to(device)
     criterion = _bce_dice_loss
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    optimizer = torch.optim.AdamW(
+        model.parameters(), lr=lr, weight_decay=weight_decay
+    )
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+    amp_enabled = bool(use_amp and device.type == 'cuda')
+    scaler = torch.amp.GradScaler('cuda', enabled=amp_enabled)
 
     train_losses = []
     val_losses = []
@@ -38,10 +56,13 @@ def train_model(model, train_loader, val_loader, model_name, epochs=15, lr=0.001
     val_dices = []
     val_precisions = []
     val_recalls = []
-    import copy
-    best_val_iou = 0.0
+    best_val_iou = -1.0
     best_epoch = 0
-    best_state = copy.deepcopy(model.state_dict())
+    best_state = {
+        key: value.detach().cpu().clone()
+        for key, value in model.state_dict().items()
+    }
+    epochs_without_improvement = 0
     num_parameters = count_parameters(model)
 
     start_time = time.time()
@@ -52,17 +73,24 @@ def train_model(model, train_loader, val_loader, model_name, epochs=15, lr=0.001
         num_train_batches = 0
 
         for images, masks in train_loader:
-            images = images.to(device)
-            masks = masks.to(device)
-            optimizer.zero_grad()
-            outputs = model(images)
-            loss = criterion(outputs, masks)
-            loss.backward()
-            optimizer.step()
+            images = images.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(
+                device_type=device.type, dtype=torch.float16,
+                enabled=amp_enabled,
+            ):
+                outputs = model(images)
+                loss = criterion(outputs, masks)
+            scaler.scale(loss).backward()
+            scaler.unscale_(optimizer)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
+            scaler.step(optimizer)
+            scaler.update()
             epoch_train_loss += loss.item()
             num_train_batches += 1
 
-        avg_train_loss = epoch_train_loss / num_train_batches
+        avg_train_loss = epoch_train_loss / max(num_train_batches, 1)
         train_losses.append(avg_train_loss)
 
         model.eval()
@@ -78,10 +106,10 @@ def train_model(model, train_loader, val_loader, model_name, epochs=15, lr=0.001
         total_fp = 0
         total_fn = 0
 
-        with torch.no_grad():
+        with torch.inference_mode():
             for images, masks in val_loader:
-                images = images.to(device)
-                masks = masks.to(device)
+                images = images.to(device, non_blocking=True)
+                masks = masks.to(device, non_blocking=True)
                 outputs = model(images)
                 loss = criterion(outputs, masks)
                 epoch_val_loss += loss.item()
@@ -104,7 +132,7 @@ def train_model(model, train_loader, val_loader, model_name, epochs=15, lr=0.001
                 total_fp += (preds * (1 - targets)).sum().item()
                 total_fn += ((1 - preds) * targets).sum().item()
 
-        avg_val_loss = epoch_val_loss / num_val_batches
+        avg_val_loss = epoch_val_loss / max(num_val_batches, 1)
         val_losses.append(avg_val_loss)
 
         accuracy = total_correct / total_pixels
@@ -119,15 +147,30 @@ def train_model(model, train_loader, val_loader, model_name, epochs=15, lr=0.001
         val_precisions.append(precision)
         val_recalls.append(recall)
 
+        previous_best = best_val_iou
         if iou > best_val_iou:
             best_val_iou = iou
             best_epoch = epoch + 1
-            best_state = copy.deepcopy(model.state_dict())
+            best_state = {
+                key: value.detach().cpu().clone()
+                for key, value in model.state_dict().items()
+            }
+        if iou > previous_best + min_delta:
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
 
         print(f"[{model_name}] Epoch {epoch+1}/{epochs} - "
               f"Train Loss: {avg_train_loss:.4f}, Val Loss: {avg_val_loss:.4f}, "
               f"Acc: {accuracy:.4f}, IoU: {iou:.4f}, Dice: {dice:.4f}")
         scheduler.step()
+
+        if patience and epochs_without_improvement >= patience:
+            print(
+                f"[{model_name}] Early stopping after epoch {epoch + 1}; "
+                "validation IoU did not improve."
+            )
+            break
 
     training_time = time.time() - start_time
 
@@ -136,7 +179,8 @@ def train_model(model, train_loader, val_loader, model_name, epochs=15, lr=0.001
 
     return {
         'model_name': model_name,
-        'epochs': epochs,
+        'epochs': len(train_losses),
+        'epochs_requested': epochs,
         'train_losses': train_losses,
         'val_losses': val_losses,
         'val_accuracies': val_accuracies,
@@ -148,6 +192,8 @@ def train_model(model, train_loader, val_loader, model_name, epochs=15, lr=0.001
         'best_epoch': best_epoch,
         'training_time': training_time,
         'num_parameters': num_parameters,
+        'amp': amp_enabled,
+        'weight_decay': weight_decay,
     }
 
 
@@ -168,10 +214,10 @@ def evaluate_model(model, test_loader):
 
     samples = []
 
-    with torch.no_grad():
+    with torch.inference_mode():
         for images, masks in test_loader:
-            images = images.to(device)
-            masks = masks.to(device)
+            images = images.to(device, non_blocking=True)
+            masks = masks.to(device, non_blocking=True)
             outputs = model(images)
 
             preds = (outputs > 0.5).float()
@@ -245,7 +291,10 @@ def save_results(all_results, save_dir="results"):
 
     plt.figure(figsize=(10, 6))
     for result in all_results:
-        plt.plot(range(1, result['epochs'] + 1), result['train_losses'], label=result['model_name'])
+        plt.plot(
+            range(1, len(result['train_losses']) + 1),
+            result['train_losses'], label=result['model_name']
+        )
     plt.xlabel('Epoch')
     plt.ylabel('Training Loss')
     plt.title('Training Loss Curves')
@@ -256,7 +305,10 @@ def save_results(all_results, save_dir="results"):
 
     plt.figure(figsize=(10, 6))
     for result in all_results:
-        plt.plot(range(1, result['epochs'] + 1), result['val_ious'], label=result['model_name'])
+        plt.plot(
+            range(1, len(result['val_ious']) + 1),
+            result['val_ious'], label=result['model_name']
+        )
     plt.xlabel('Epoch')
     plt.ylabel('Validation IoU')
     plt.title('Validation IoU Curves')
@@ -304,7 +356,45 @@ def save_results(all_results, save_dir="results"):
         torch.save(result['model'].state_dict(), os.path.join("saved_models", f"{name}.pth"))
 
 
-if __name__ == "__main__":
+def _parse_args():
+    parser = argparse.ArgumentParser(
+        description="Train and compare the oil-spill segmentation models."
+    )
+    parser.add_argument(
+        "--models", nargs="+",
+        choices=("CNN", "DeepLabV3+", "Hybrid CNN-Transformer"),
+        default=("CNN", "DeepLabV3+", "Hybrid CNN-Transformer"),
+    )
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--batch-size", type=int, default=16)
+    parser.add_argument("--target-size", type=int, choices=(64, 96, 128), default=64)
+    parser.add_argument("--max-train", type=int, default=6000)
+    parser.add_argument("--max-val", type=int, default=900)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--patience", type=int, default=5)
+    parser.add_argument("--grad-clip", type=float, default=1.0)
+    parser.add_argument(
+        "--workers", type=int,
+        default=max(0, min(4, (os.cpu_count() or 2) - 1)),
+    )
+    parser.add_argument(
+        "--amp", action=argparse.BooleanOptionalAction, default=True,
+        help="use CUDA mixed precision when a GPU is available",
+    )
+    parser.add_argument("--seed", type=int, default=42)
+    return parser.parse_args()
+
+
+def main():
+    args = _parse_args()
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(args.seed)
+    torch.set_float32_matmul_precision("high")
+
     print("Downloading dataset...")
     download_dataset()
 
@@ -314,13 +404,20 @@ if __name__ == "__main__":
         print(f"  {key}: {value}")
 
     print("\nCreating data loaders...")
-    train_loader, val_loader, test_loader, split_info = get_combined_data_loaders(batch_size=16, target_size=64, max_train=2500, max_val=600)
+    train_loader, val_loader, test_loader, split_info = get_combined_data_loaders(
+        batch_size=args.batch_size,
+        target_size=args.target_size,
+        max_train=args.max_train,
+        max_val=args.max_val,
+        num_workers=args.workers,
+        seed=args.seed,
+    )
     print(f"  Train: {split_info['train']}, Val: {split_info['val']}, Test: {split_info['test']}")
+    print(f"  Selected by source: {split_info['selected_sources']}")
 
-    model_names = ["CNN", "DeepLabV3+", "Hybrid CNN-Transformer"]
     all_results = []
 
-    for model_name in model_names:
+    for model_name in args.models:
         print(f"\n{'='*60}")
         print(f"Training {model_name}...")
         print(f"{'='*60}")
@@ -328,8 +425,13 @@ if __name__ == "__main__":
         model = get_model(model_name)
         print(f"Parameters: {count_parameters(model):,}")
 
-        n_epochs = 10
-        result = train_model(model, train_loader, val_loader, model_name, epochs=n_epochs, lr=0.001)
+        result = train_model(
+            model, train_loader, val_loader, model_name,
+            epochs=args.epochs, lr=args.lr,
+            weight_decay=args.weight_decay,
+            patience=args.patience, use_amp=args.amp,
+            grad_clip=args.grad_clip,
+        )
 
         print(f"\nEvaluating {model_name} on test set...")
         test_metrics, samples = evaluate_model(model, test_loader)
@@ -367,3 +469,7 @@ if __name__ == "__main__":
             best_model = result['model_name']
 
     print(f"\nBest model based on IoU: {best_model} (IoU: {best_iou:.4f})")
+
+
+if __name__ == "__main__":
+    main()

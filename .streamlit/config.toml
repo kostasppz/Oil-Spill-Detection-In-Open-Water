@@ -1,0 +1,27 @@
+[browser]
+gatherUsageStats = false
+
+[client]
+showErrorDetails = "none"
+toolbarMode = "minimal"
+
+[server]
+headless = true
+maxUploadSize = 20
+maxMessageSize = 50
+
+[theme]
+base = "dark"
+primaryColor = "#22D3A7"
+backgroundColor = "#07131D"
+secondaryBackgroundColor = "#0D1E2C"
+textColor = "#E8F2F6"
+linkColor = "#60A5FA"
+borderColor = "#1E3A4D"
+showWidgetBorder = true
+baseRadius = "0.75rem"
+buttonRadius = "full"
+font = "sans-serif"
+headingFont = "sans-serif"
+codeFont = "monospace"
+chartCategoricalColors = ["#22D3A7", "#60A5FA", "#FBBF24", "#F87171", "#A78BFA"]

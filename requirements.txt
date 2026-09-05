@@ -1,16 +1,5 @@
-streamlit==1.61.0
-starlette==1.3.1
-
-torch==2.13.0
-torchvision==0.28.0
-
-pillow==12.3.0
-numpy==2.5.1
-pandas==3.0.5
-scipy==1.18.0
-
-matplotlib==3.11.1
-plotly==6.9.0
-
-gdown==6.1.0
-kagglehub==1.0.2
+# CPU runtime used by app.py on Streamlit Community Cloud.
+-r requirements-common.txt
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.13.0+cpu; platform_system != "Darwin"
+torch==2.13.0; platform_system == "Darwin"

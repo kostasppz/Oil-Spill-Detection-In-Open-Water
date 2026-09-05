@@ -243,6 +243,21 @@ class HybridCNNTransformer(nn.Module):
         self.final_conv = nn.Conv2d(16, 1, 1)
         self.sigmoid = nn.Sigmoid()
 
+    def _position_encoding(self, height, width):
+        """Resize the learned 8 x 8 grid for higher-resolution training.
+
+        The stored parameter keeps its original shape, so the published
+        64 x 64 checkpoint remains fully compatible. Interpolation is only
+        used when a training run selects a larger input resolution.
+        """
+        if (height, width) == (8, 8):
+            return self.pos_encoding
+        grid = self.pos_encoding.reshape(1, 8, 8, 128).permute(0, 3, 1, 2)
+        grid = F.interpolate(
+            grid, size=(height, width), mode="bilinear", align_corners=False
+        )
+        return grid.permute(0, 2, 3, 1).reshape(1, height * width, 128)
+
     def forward(self, x):
         e1 = self.enc1(x)
         p1 = self.pool1(e1)
@@ -255,7 +270,7 @@ class HybridCNNTransformer(nn.Module):
 
         B, C, H, W = p3.shape
         t = p3.flatten(2).permute(0, 2, 1)
-        t = t + self.pos_encoding[:, :H * W, :]
+        t = t + self._position_encoding(H, W)
         t = self.transformer(t)
         t = t.permute(0, 2, 1).view(B, C, H, W)
 

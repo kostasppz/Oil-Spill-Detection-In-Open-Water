@@ -25,10 +25,8 @@ import matplotlib
 matplotlib.use("Agg")
 
 import os
-import sys
 import json
 import time
-import copy
 import shutil
 import argparse
 
@@ -91,7 +89,8 @@ def oil_metrics(model, loader, device):
     model.eval()
     inter = union = tp = fp = fn = 0.0
     for img, mask in loader:
-        img = img.to(device); mask = mask.to(device)
+        img = img.to(device, non_blocking=True)
+        mask = mask.to(device, non_blocking=True)
         pred = (model(img) > 0.5).float()
         inter += (pred * mask).sum().item()
         union += ((pred + mask) > 0).float().sum().item()
@@ -110,7 +109,7 @@ def clean_stats(model, loader, device):
     model.eval()
     maxes = []
     for img, _ in loader:
-        img = img.to(device)
+        img = img.to(device, non_blocking=True)
         out = model(img)
         m = out.view(out.size(0), -1).max(dim=1).values.cpu().numpy()
         maxes.extend(m.tolist())
@@ -164,7 +163,9 @@ def train_one(name, loaders, args, device, logf):
     if args.init_from:
         ipath = os.path.join(args.init_from, model_filename(name))
         if os.path.exists(ipath):
-            model.load_state_dict(torch.load(ipath, map_location=device))
+            model.load_state_dict(
+                torch.load(ipath, map_location=device, weights_only=True)
+            )
             print(f"[{name}] warm-start from {ipath}", flush=True)
         else:
             print(f"[{name}] WARN: init-from missing, training from scratch: {ipath}",
@@ -172,6 +173,8 @@ def train_one(name, loaders, args, device, logf):
     lr = args.cnn_lr if name == "CNN" else args.lr
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=args.epochs)
+    amp_enabled = bool(args.amp and device.type == "cuda")
+    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
     history = []
     os.makedirs(CAND_DIR, exist_ok=True)
@@ -180,17 +183,28 @@ def train_one(name, loaders, args, device, logf):
     epoch_path = lambda ep: os.path.join(
         EPOCH_DIR, model_filename(name).replace(".pth", f"_ep{ep}.pth"))
     t0 = time.time()
+    best_score = -float("inf")
+    epochs_without_improvement = 0
 
     for ep in range(1, args.epochs + 1):
         model.train()
         tl = 0.0
         nb = 0
         for img, mask in loaders["train"]:
-            img = img.to(device); mask = mask.to(device)
-            opt.zero_grad()
-            loss = balanced_loss(model(img), mask, args.lambda_clean, args.topk_frac)
-            loss.backward()
-            opt.step()
+            img = img.to(device, non_blocking=True)
+            mask = mask.to(device, non_blocking=True)
+            opt.zero_grad(set_to_none=True)
+            with torch.autocast(
+                device_type=device.type, dtype=torch.float16, enabled=amp_enabled
+            ):
+                loss = balanced_loss(
+                    model(img), mask, args.lambda_clean, args.topk_frac
+                )
+            scaler.scale(loss).backward()
+            scaler.unscale_(opt)
+            torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+            scaler.step(opt)
+            scaler.update()
             tl += loss.item(); nb += 1
         sched.step()
 
@@ -212,11 +226,27 @@ def train_one(name, loaders, args, device, logf):
         print(line, flush=True)
         logf.write(line + "\n"); logf.flush()
 
+        # Optimize oil IoU while penalizing clean-water false-positive behavior.
+        # This keeps early stopping aligned with the constrained checkpoint rule.
+        score = iou - 0.50 * cs["frac_high"] - 0.10 * cs["p95_max"]
+        if score > best_score + args.min_delta:
+            best_score = score
+            epochs_without_improvement = 0
+        else:
+            epochs_without_improvement += 1
+        if args.patience and epochs_without_improvement >= args.patience:
+            stop = f"[{name}] early stop at epoch {ep}; no validation gain"
+            print(stop, flush=True)
+            logf.write(stop + "\n"); logf.flush()
+            break
+
     dt = time.time() - t0
     chosen, reason = select_epoch(name, history)
     best_epoch = chosen["epoch"]
     shutil.copyfile(epoch_path(best_epoch), cand_path)
-    model.load_state_dict(torch.load(epoch_path(best_epoch), map_location=device))
+    model.load_state_dict(
+        torch.load(epoch_path(best_epoch), map_location=device, weights_only=True)
+    )
     t_iou, t_recall, t_dice = oil_metrics(model, loaders["oil_test"], device)
 
     summary = {
@@ -226,11 +256,14 @@ def train_one(name, loaders, args, device, logf):
         "train_time": dt, "num_parameters": count_parameters(model),
         "lr": lr, "weight_decay": args.weight_decay,
         "lambda_clean": args.lambda_clean, "topk_frac": args.topk_frac,
+        "target_size": args.target_size, "batch_size": args.batch_size,
+        "amp": amp_enabled, "epochs_completed": len(history),
         "history": history,
     }
     os.makedirs("results", exist_ok=True)
     out = f"results/retrain_{model_filename(name).replace('.pth', '')}.json"
-    json.dump(summary, open(out, "w"), indent=2)
+    with open(out, "w", encoding="utf-8") as handle:
+        json.dump(summary, handle, indent=2)
     final = (f"DONE {name}: {reason} best_ep{best_epoch} testIoU={t_iou:.4f} "
              f"testRecall={t_recall:.4f} cleanFracHigh={chosen['clean_frac_high']:.3f} "
              f"cleanP95={chosen['clean_p95_max']:.4f} userMax={chosen['user_max']:.3f} "
@@ -245,6 +278,11 @@ def main():
     ap.add_argument("models", nargs="*")
     ap.add_argument("--epochs", type=int, default=8)
     ap.add_argument("--max-train", type=int, default=3000)
+    ap.add_argument("--batch-size", type=int, default=16)
+    ap.add_argument("--target-size", type=int, choices=(64, 96, 128), default=64)
+    ap.add_argument(
+        "--workers", type=int, default=max(0, min(4, (os.cpu_count() or 2) - 1))
+    )
     ap.add_argument("--neg-frac", type=float, default=0.50)
     ap.add_argument("--synth-frac", type=float, default=0.25)
     ap.add_argument("--lr", type=float, default=5e-4)
@@ -252,6 +290,13 @@ def main():
     ap.add_argument("--weight-decay", type=float, default=1e-4)
     ap.add_argument("--lambda-clean", type=float, default=0.5)
     ap.add_argument("--topk-frac", type=float, default=0.03)
+    ap.add_argument("--grad-clip", type=float, default=1.0)
+    ap.add_argument("--patience", type=int, default=4)
+    ap.add_argument("--min-delta", type=float, default=1e-4)
+    ap.add_argument(
+        "--amp", action=argparse.BooleanOptionalAction, default=True,
+        help="use CUDA mixed precision when a GPU is available",
+    )
     ap.add_argument("--init-from", type=str, default="",
                     help="warm-start each model from <dir>/<model>.pth (e.g. saved_models)")
     ap.add_argument("--force", action="store_true")
@@ -261,11 +306,16 @@ def main():
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(42)
     np.random.seed(42)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(42)
+    torch.set_float32_matmul_precision("high")
 
     print("Building balanced loaders...", flush=True)
     loaders = get_balanced_data_loaders(
-        batch_size=16, target_size=64, max_train=a.max_train,
-        neg_frac=a.neg_frac, synth_frac=a.synth_frac)
+        batch_size=a.batch_size, target_size=a.target_size,
+        max_train=a.max_train, neg_frac=a.neg_frac,
+        synth_frac=a.synth_frac, num_workers=a.workers,
+    )
     print("Mix:", loaders["info"], flush=True)
 
     os.makedirs(CAND_DIR, exist_ok=True)
@@ -275,6 +325,8 @@ def main():
                    f"models={names} epochs={a.epochs} "
                    f"lambda_clean={a.lambda_clean} wd={a.weight_decay} "
                    f"lr={a.lr} cnn_lr={a.cnn_lr} "
+                   f"target_size={a.target_size} batch={a.batch_size} "
+                   f"workers={a.workers} amp={a.amp} "
                    f"init_from={a.init_from or 'scratch'} "
                    f"mix={loaders['info']} ===\n")
         logf.flush()

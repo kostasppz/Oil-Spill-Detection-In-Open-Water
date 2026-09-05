@@ -8,6 +8,7 @@ import io
 import time
 import hashlib
 import tempfile
+import logging
 from datetime import datetime
 import matplotlib
 matplotlib.use('Agg')
@@ -15,7 +16,7 @@ import matplotlib.pyplot as plt
 from models import get_model, count_parameters
 import detection as det
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "2.0.0"
 MAX_UPLOAD_MB = 20
 MAX_INPUT_DIM = 4096
 # Longest side (px) the annotated overlay is rendered at. The coarse model
@@ -27,15 +28,17 @@ DISPLAY_MAX = 768
 # while blocking crafted PNG/JPEG bombs that would exhaust memory.
 Image.MAX_IMAGE_PIXELS = 50_000_000
 
+LOGGER = logging.getLogger("spillscan")
+torch.set_num_threads(max(1, min(4, os.cpu_count() or 1)))
+
 META_DESCRIPTION = (
-    "SpillScan AI detects oil spills in satellite, drone and phone imagery "
-    "using three deep-learning segmentation models (CNN, DeepLabV3+ and a "
-    "Hybrid CNN-Transformer) trained on 17,000+ real SAR, aerial and UAV "
-    "images. Free research preview for environmental monitoring."
+    "SpillScan is a research application for examining possible oil slicks "
+    "in SAR, aerial, UAV and field imagery with three semantic-segmentation "
+    "architectures. Results require independent expert verification."
 )
 
 st.set_page_config(
-    page_title="SpillScan AI — Oil Spill Detection from Satellite, Drone & Phone Images",
+    page_title="SpillScan — Oil Spill Segmentation Research",
     page_icon="🛰️",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -71,7 +74,7 @@ def _inject_seo_head():
             return el;
           }};
           const desc = {META_DESCRIPTION!r};
-          const title = "SpillScan AI — Oil Spill Detection from Satellite, Drone & Phone Images";
+          const title = "SpillScan — Oil Spill Segmentation Research";
 
           upsert('meta[name="description"]', () => {{
             const m = doc.createElement('meta');
@@ -129,30 +132,73 @@ except Exception:
 
 CUSTOM_CSS = """
 <style>
-    .main .block-container { padding-top: 2rem; max-width: 1280px; }
-    h1, h2, h3 { letter-spacing: -0.02em; }
-    .hero {
-        background: linear-gradient(135deg, #0F2027 0%, #203A43 50%, #2C5364 100%);
-        padding: 2.5rem 2rem; border-radius: 18px; margin-bottom: 1.5rem;
-        border: 1px solid rgba(0, 212, 170, 0.25);
+    :root {
+        --ocean-950: #06111A;
+        --ocean-900: #0A1823;
+        --ocean-800: #102635;
+        --line: rgba(125, 169, 189, .18);
+        --text-soft: #A8BBC7;
+        --mint: #22D3A7;
+        --blue: #60A5FA;
     }
-    .hero h1 { color: #FFFFFF; font-size: 2.4rem; margin: 0 0 .5rem 0; }
-    .hero p { color: #B5C2D0; font-size: 1.05rem; margin: 0; }
+    .stApp {
+        background:
+            radial-gradient(circle at 82% 2%, rgba(34, 211, 167, .08), transparent 26rem),
+            radial-gradient(circle at 8% 28%, rgba(96, 165, 250, .07), transparent 24rem),
+            var(--ocean-950);
+    }
+    .main .block-container {
+        padding-top: 2.2rem;
+        padding-bottom: 3rem;
+        max-width: 1280px;
+    }
+    h1, h2, h3 { letter-spacing: -0.02em; }
+    section[data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #081722 0%, #0B1E2A 100%);
+        border-right: 1px solid var(--line);
+    }
+    .hero {
+        position: relative;
+        overflow: hidden;
+        background: linear-gradient(135deg, rgba(13, 39, 53, .96), rgba(13, 66, 71, .90));
+        padding: 3rem 2.4rem; border-radius: 24px; margin-bottom: 1.75rem;
+        border: 1px solid rgba(34, 211, 167, 0.28);
+        box-shadow: 0 22px 60px rgba(0, 0, 0, .24);
+    }
+    .hero::after {
+        content: ""; position: absolute; width: 260px; height: 260px;
+        right: -90px; top: -125px; border-radius: 50%;
+        background: rgba(34, 211, 167, .11); filter: blur(2px);
+    }
+    .hero h1 { color: #FFFFFF; font-size: clamp(2.25rem, 5vw, 3.4rem); margin: .8rem 0 .65rem 0; }
+    .hero p { color: #C4D4DC; font-size: 1.08rem; line-height: 1.65; margin: 0; max-width: 820px; }
     .pill {
         display: inline-block; padding: 4px 12px; border-radius: 999px;
-        background: rgba(0, 212, 170, 0.15); color: #00D4AA;
+        background: rgba(34, 211, 167, 0.14); color: var(--mint);
         font-size: 0.78rem; font-weight: 600; letter-spacing: 0.03em;
-        margin-right: 8px; border: 1px solid rgba(0, 212, 170, 0.35);
+        margin-right: 8px; border: 1px solid rgba(34, 211, 167, 0.35);
     }
     .stat-card {
-        background: #161B28; border: 1px solid #2A3142;
-        border-radius: 14px; padding: 1.1rem 1.2rem;
+        height: 100%;
+        background: linear-gradient(160deg, rgba(16, 38, 53, .92), rgba(10, 27, 39, .92));
+        border: 1px solid var(--line);
+        border-radius: 16px; padding: 1.2rem 1.25rem;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, .13);
+        transition: transform .16s ease, border-color .16s ease;
     }
-    .stat-card .label { color: #8A94A6; font-size: .78rem;
+    .stat-card:hover { transform: translateY(-2px); border-color: rgba(34, 211, 167, .34); }
+    .stat-card .label { color: var(--text-soft); font-size: .78rem;
         text-transform: uppercase; letter-spacing: .08em; }
-    .stat-card .value { color: #E8EAF0; font-size: 1.7rem;
+    .stat-card .value { color: #F3FAFC; font-size: 1.8rem;
         font-weight: 700; margin-top: 4px; }
-    .stat-card .sub { color: #00D4AA; font-size: .82rem; margin-top: 2px; }
+    .stat-card .sub { color: var(--mint); font-size: .82rem; margin-top: 2px; }
+    .method-note {
+        display: grid; grid-template-columns: auto 1fr; gap: .9rem;
+        align-items: center; padding: .95rem 1.1rem; margin: 0 0 1.35rem;
+        border: 1px solid rgba(96, 165, 250, .24); border-radius: 14px;
+        background: rgba(96, 165, 250, .07); color: #C9D9E2;
+    }
+    .method-note b { color: #EAF5FA; }
     .alert-danger {
         background: linear-gradient(90deg, rgba(255,71,87,0.18), rgba(255,71,87,0.05));
         border-left: 4px solid #FF4757; padding: 1rem 1.2rem;
@@ -174,8 +220,22 @@ CUSTOM_CSS = """
         margin: 2px 4px 2px 0; border: 1px solid #2A3F66;
     }
     div[data-testid="stMetric"] {
-        background: #161B28; border: 1px solid #2A3142;
-        border-radius: 12px; padding: 1rem;
+        background: rgba(13, 30, 44, .92); border: 1px solid var(--line);
+        border-radius: 14px; padding: 1rem;
+    }
+    div[data-testid="stFileUploaderDropzone"] {
+        background: rgba(13, 30, 44, .78); border: 1px dashed rgba(34, 211, 167, .45);
+        border-radius: 16px;
+    }
+    div[data-testid="stVerticalBlockBorderWrapper"] {
+        border-color: var(--line); border-radius: 18px;
+        background: rgba(8, 23, 34, .44);
+    }
+    .stButton > button, .stDownloadButton > button { font-weight: 650; }
+    @media (max-width: 700px) {
+        .main .block-container { padding-top: 1.2rem; }
+        .hero { padding: 2rem 1.25rem; border-radius: 18px; }
+        .hero p { font-size: 1rem; }
     }
 </style>
 """
@@ -239,15 +299,24 @@ def _resolve_model_path(model_name):
             return cache_path
         # Download to a unique temp file, verify, then atomically move into place
         # so a partial/corrupt download is never accepted as the cache.
-        tmp_path = f"{cache_path}.{os.getpid()}.tmp"
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f"{filename}.", suffix=".tmp", dir=MODEL_CACHE_DIR
+        )
+        os.close(fd)
         try:
             import gdown
-            gdown.download(id=remote["id"], output=tmp_path, quiet=True)
+            downloaded = gdown.download(
+                id=remote["id"], output=tmp_path, quiet=True
+            )
+            if not downloaded:
+                return None
             if not os.path.exists(tmp_path) or _sha256(tmp_path) != expected:
+                LOGGER.error("Integrity check failed for model %s", model_name)
                 return None
             os.replace(tmp_path, cache_path)
             return cache_path
         except Exception:
+            LOGGER.exception("Unable to resolve weights for %s", model_name)
             return None
         finally:
             if os.path.exists(tmp_path):
@@ -270,6 +339,7 @@ def load_model(model_name):
         model.eval()
         return model
     except Exception:
+        LOGGER.exception("Unable to load model %s", model_name)
         return None
 
 
@@ -281,6 +351,7 @@ def load_results():
         with open(results_path, 'r') as f:
             return json.load(f)
     except (json.JSONDecodeError, OSError):
+        LOGGER.exception("Unable to read training results from %s", results_path)
         return None
 
 
@@ -636,7 +707,7 @@ def render_authority_panel(severity_label):
         st.caption(
             "If this looks like a real spill, report it immediately. "
             "Authorities can dispatch responders, satellites and clean-up crews. "
-            "SpillScan AI is a research preview — your report saves real water."
+            "SpillScan is a research preview — your report may support a faster response."
         )
         cols = st.columns(2)
         for i, (region, name, phone, url) in enumerate(AUTHORITY_HOTLINES):
@@ -655,8 +726,8 @@ def render_authority_panel(severity_label):
 
 def render_sidebar():
     with st.sidebar:
-        st.markdown("### 🛰️  SpillScan AI")
-        st.caption("Oil spill detection from satellite, drone & phone imagery")
+        st.markdown("### ◉  SpillScan")
+        st.caption("Oil-spill segmentation research workbench")
         st.divider()
 
         # Honour programmatic navigation from in-page buttons
@@ -679,8 +750,8 @@ def render_sidebar():
                 st.markdown(f"`{best}`")
                 st.caption(f"Test IoU: {iou:.3f}")
         st.divider()
-        st.caption("Trained on combined SAR + drone + UAV data")
-        st.caption(f"v{APP_VERSION} · SpillScan AI")
+        st.caption("Evaluated on SAR, aerial and UAV imagery")
+        st.caption(f"v{APP_VERSION} · SpillScan")
         st.caption("⚠️ Research preview — not for emergency response")
     return page
 
@@ -689,13 +760,19 @@ def page_overview():
     st.markdown(
         """
         <div class="hero">
-            <span class="pill">DEEP LEARNING · SEGMENTATION</span>
+            <span class="pill">SEMANTIC SEGMENTATION</span>
             <span class="pill" style="background:rgba(122,184,255,0.15); color:#7AB8FF; border-color:rgba(122,184,255,0.35);">RESEARCH PREVIEW</span>
-            <h1>SpillScan AI</h1>
-            <p>Detect oil spills in seconds from satellite imagery, drone footage,
-            or even a photo taken with your phone — powered by three deep-learning
-            segmentation models trained on a combined real-world corpus of
-            17,000+ images.</p>
+            <h1>SpillScan</h1>
+            <p>An interactive research environment for examining possible oil
+            slicks in SAR, aerial, UAV and field imagery. Three segmentation
+            architectures provide pixel-level probability maps and comparable
+            outputs for method evaluation.</p>
+        </div>
+        <div class="method-note">
+            <span style="font-size:1.2rem;">◈</span>
+            <div><b>Research scope.</b> A model result is decision support, not proof
+            of contamination. Operational reports must be confirmed with domain
+            experts, additional imagery and, where possible, field observations.</div>
         </div>
         """,
         unsafe_allow_html=True,
@@ -704,7 +781,7 @@ def page_overview():
     results = load_results()
     best_name = get_best_model_name(results) if results else "—"
     best_iou = results[best_name]['test_metrics']['iou'] if results and best_name else 0
-    total_train_imgs = "17.4K+"
+    total_train_imgs = "17K+"
 
     c1, c2, c3, c4 = st.columns(4)
     with c1:
@@ -716,8 +793,8 @@ def page_overview():
         <div class="value">3</div><div class="sub">SAR · Aerial · UAV drone</div></div>""",
         unsafe_allow_html=True)
     with c3:
-        st.markdown(f"""<div class="stat-card"><div class="label">Training Images</div>
-        <div class="value">{total_train_imgs}</div><div class="sub">Combined corpus</div></div>""",
+        st.markdown(f"""<div class="stat-card"><div class="label">Source Images</div>
+        <div class="value">{total_train_imgs}</div><div class="sub">Available source corpus</div></div>""",
         unsafe_allow_html=True)
     with c4:
         st.markdown(f"""<div class="stat-card"><div class="label">Best Test IoU</div>
@@ -772,7 +849,7 @@ def page_overview():
     with h1:
         st.markdown("**1 · Capture or upload**\n\nTake a photo with your phone camera, upload a drone shot, or drop in a satellite tile.")
     with h2:
-        st.markdown("**2 · AI segmentation**\n\nThe model classifies every pixel as oil or background and produces a probability heat-map.")
+        st.markdown("**2 · Model inference**\n\nThe selected model assigns an oil probability to each pixel and produces a heat map.")
     with h3:
         st.markdown("**3 · Risk report**\n\nGet an instant severity rating, oil-coverage percentage, and a downloadable overlay image.")
 
@@ -1240,7 +1317,7 @@ def _build_text_report(info, meta, model_label, severity, accuracy_mode, thresho
     for a in _recommended_actions(severity):
         L.append(f"  - {a}")
     L.append("")
-    L.append("Research preview. AI segmentation assists detection but is not a")
+    L.append("Research preview. Model segmentation supports screening but is not a")
     L.append("substitute for official verification. Sizes are relative to the image")
     L.append("frame, not calibrated ground measurements.")
     return "\n".join(L)
@@ -1325,7 +1402,7 @@ def _render_overlay(display_rgb, mask_bool, info, model_label,
 
         axes[1].set_title(title, color=title_color, fontsize=12, pad=10)
         axes[1].text(
-            W - 4, H - 6, "SpillScan AI",
+            W - 4, H - 6, "SpillScan",
             color="#FFFFFF", fontsize=8, ha='right', va='bottom',
             alpha=0.65,
             path_effects=[patheffects.withStroke(linewidth=2, foreground="#0E1117")],
@@ -1346,10 +1423,10 @@ def page_predict():
         """
         <div class="hero">
             <span class="pill">LIVE DETECTOR</span>
-            <h1>Detect Oil Spills</h1>
+            <h1>Analyse an Image</h1>
             <p>Take a photo with your phone or drone, upload a satellite tile,
-            and get instant AI-powered segmentation, severity scoring, and a
-            downloadable report overlay.</p>
+            and inspect the segmentation, confidence pattern and downloadable
+            report overlay. Always verify a suspected spill independently.</p>
         </div>
         """,
         unsafe_allow_html=True,
@@ -1649,7 +1726,7 @@ def page_predict():
             st.markdown(f"#### 🧭 Recommended actions · {sev_label}")
             for action in _recommended_actions(sev_label):
                 st.markdown(f"- {action}")
-            st.caption("Research preview — AI segmentation assists, it does not replace "
+            st.caption("Research preview — model segmentation assists, it does not replace "
                        "official verification by trained responders.")
 
         with st.expander("🔬 Detailed maps", expanded=False):
@@ -1894,7 +1971,7 @@ def page_about():
         """
         <div class="hero">
             <span class="pill">ABOUT</span>
-            <h1>About SpillScan AI</h1>
+            <h1>About SpillScan</h1>
             <p>How the system works, what it can and cannot do, and how to use it
             responsibly in real-world environmental monitoring.</p>
         </div>
@@ -1905,7 +1982,7 @@ def page_about():
     st.subheader("Methodology")
     st.markdown(
         """
-        SpillScan AI is a **binary semantic-segmentation** pipeline. Every pixel
+        SpillScan is a **binary semantic-segmentation** pipeline. Every pixel
         of an input image is classified as **oil** or **background** by a
         convolutional neural network. Three independent architectures are
         trained on the same combined corpus so their predictions can be
@@ -1913,12 +1990,15 @@ def page_about():
 
         - **Input:** any RGB image (satellite, drone, phone) — automatically
           resized to 64 × 64 px for inference.
-        - **Training:** 10 epochs · BCE + Dice combined loss · Adam optimiser ·
-          Cosine-annealing learning-rate schedule · synchronised
-          flip / 90° rotation augmentation on the training split only ·
-          best-checkpoint restore on highest validation IoU.
-        - **Inference:** optional 4× test-time augmentation (TTA) averages
-          horizontal-, vertical- and both-flipped passes for cleaner masks.
+        - **Training pipeline:** source-balanced sampling · real and synthetic
+          clean-water controls · BCE + Dice loss with an additional clean-water
+          penalty · AdamW · cosine learning-rate decay · mixed precision on
+          CUDA · early stopping and best-checkpoint restoration.
+        - **Robustness:** synchronised flips and rotations preserve mask
+          alignment; mild intensity, grayscale and noise perturbations model
+          changes in illumination and sensor response.
+        - **Inference:** optional 8× test-time augmentation (TTA) averages
+          rotated and flipped views for more stable probability maps.
         - **Post-processing:** morphological opening + closing and a minimum
           connected-component area filter remove small specks before the
           contour is drawn.
@@ -1935,6 +2015,8 @@ def page_about():
         - 🚁  **Kaggle `youssefahmedd03/oil-spill`** — Roboflow UAV / drone
           imagery, 9,374 train / 181 val / 56 test, YOLO-polygon labels
           rasterised to binary masks.
+        - 🌊  **Intel image classification / sea class** — independent RGB
+          clean-water photographs used as negative controls in balanced runs.
 
         Splits are kept **source-clean** — train, val and test never share
         official partitions — so reported scores reflect honest generalisation.
@@ -1962,7 +2044,7 @@ def page_about():
     st.markdown(
         """
         <div class="alert-warn">
-        <b>SpillScan AI is a research preview, not a certified detection system.</b>
+        <b>SpillScan is a research prototype, not a certified detection system.</b>
         Please read this before relying on a result.
         </div>
         """,
@@ -1982,14 +2064,13 @@ def page_about():
           close-ups are out of scope.
         - **64 × 64 resolution.** Fine slicks thinner than a few pixels may be
           missed; very large frames are downsampled before inference.
-        - **Confidence-gated, deliberately cautious.** The models were trained
-          on oil imagery only, so on unfamiliar scenes (clean open water, ferries,
-          harbours) they can produce a weak, ambiguous signal. To avoid false
-          alarms, SpillScan only reports a **confirmed detection** when the model
-          is decisively confident; a weak signal is shown as **“unconfirmed
-          signal”** and a flat scene as **“no clear signature.”** Neither is a
-          guarantee the water is clean — they mean *this tool cannot confirm
-          oil here*, so verify independently.
+        - **Confidence-gated, deliberately cautious.** The source data remain
+          strongly biased toward oil-positive scenes, despite the clean-water
+          controls used by the balanced pipeline. On unfamiliar scenes (clean
+          water, ferries or harbours) a model can still produce an ambiguous
+          signal. SpillScan reports a **confirmed detection** only when a
+          decisive high-confidence region is present. Neither an unconfirmed
+          signal nor no clear signature guarantees that the water is clean.
         - **Accuracy ceiling without retraining.** Confirmed-detection reliability
           is limited by the current weights. Authority-grade performance would
           require retraining on a broader, balanced dataset that includes clean
@@ -2002,8 +2083,8 @@ def page_about():
 
     st.subheader("Citation")
     st.code(
-        """@software{spillscan_ai_2026,
-  title  = {SpillScan AI: Multi-model oil-spill segmentation from SAR,
+        """@software{spillscan_2026,
+  title  = {SpillScan: Multi-model oil-spill segmentation from SAR,
             aerial and UAV imagery},
   year   = {2026},
   note   = {Research preview, v""" + APP_VERSION + """},
@@ -2028,7 +2109,7 @@ def render_footer():
         <div style="margin-top:3rem; padding:1.25rem 1rem;
                     border-top:1px solid #2A3142; color:#8A94A6;
                     font-size:.8rem; text-align:center;">
-            <b style="color:#E8EAF0;">SpillScan AI</b> ·
+            <b style="color:#E8EAF0;">SpillScan</b> ·
             v{APP_VERSION} · Research preview ·
             <span style="color:#FFA502;">Not for emergency response</span> ·
             Built with PyTorch &amp; Streamlit

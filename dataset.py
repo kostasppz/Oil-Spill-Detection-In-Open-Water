@@ -5,7 +5,6 @@ import glob
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader, ConcatDataset, Subset, random_split
-from torchvision import transforms
 from PIL import Image, ImageDraw
 import gdown
 
@@ -283,12 +282,20 @@ def get_data_loaders(data_dir="data", batch_size=16, target_size=64, max_train=2
 
 
 class _AugmentWrapper(Dataset):
-    """Light geometric augmentation: random horizontal/vertical flip + 90° rotation.
-    Applied identically to image and mask, training set only."""
-    def __init__(self, base):
+    """Sensor-aware augmentation applied to the training split only.
+
+    Geometric operations are synchronized between image and mask. Mild
+    intensity, grayscale and noise perturbations are applied only to the image
+    to reduce sensitivity to illumination, sea state and sensor modality.
+    """
+
+    def __init__(self, base, photometric=True):
         self.base = base
+        self.photometric = photometric
+
     def __len__(self):
         return len(self.base)
+
     def __getitem__(self, idx):
         img, mask = self.base[idx]
         if torch.rand(1).item() < 0.5:
@@ -298,12 +305,83 @@ class _AugmentWrapper(Dataset):
         k = int(torch.randint(0, 4, (1,)).item())
         if k:
             img = torch.rot90(img, k, dims=[1, 2]); mask = torch.rot90(mask, k, dims=[1, 2])
+
+        if self.photometric:
+            if torch.rand(1).item() < 0.35:
+                contrast = 0.80 + 0.40 * torch.rand(1).item()
+                brightness = -0.08 + 0.16 * torch.rand(1).item()
+                img = img * contrast + brightness
+            if torch.rand(1).item() < 0.20:
+                gray = img.mean(dim=0, keepdim=True)
+                blend = 0.55 + 0.45 * torch.rand(1).item()
+                img = blend * gray.expand_as(img) + (1.0 - blend) * img
+            if torch.rand(1).item() < 0.25:
+                noise_std = 0.005 + 0.025 * torch.rand(1).item()
+                img = img + torch.randn_like(img) * noise_std
+            img = img.clamp_(0.0, 1.0)
         return img, mask
 
 
+def _source_balanced_subset(datasets, total, seed):
+    """Sample an approximately equal number of items from each source.
+
+    A plain random subset of a concatenated corpus lets the largest dataset
+    dominate. Equal source quotas preserve SAR, aerial and UAV representation,
+    while unused quota is redistributed when a source is too small.
+    """
+    available = [len(dataset) for dataset in datasets]
+    requested = (
+        sum(available) if total is None or int(total) <= 0
+        else min(int(total), sum(available))
+    )
+    counts = [0] * len(datasets)
+    remaining = requested
+
+    while remaining:
+        active = [i for i, size in enumerate(available) if counts[i] < size]
+        if not active:
+            break
+        share = max(1, remaining // len(active))
+        progressed = False
+        for i in active:
+            take = min(share, available[i] - counts[i], remaining)
+            counts[i] += take
+            remaining -= take
+            progressed = progressed or take > 0
+            if remaining == 0:
+                break
+        if not progressed:
+            break
+
+    subsets = [
+        _subset(dataset, count, seed + i * 997)
+        for i, (dataset, count) in enumerate(zip(datasets, counts))
+        if count > 0
+    ]
+    if not subsets:
+        raise ValueError("Cannot create a source-balanced subset from empty datasets")
+    return ConcatDataset(subsets), counts
+
+
+def _make_loader(dataset, batch_size, shuffle, num_workers=0):
+    """Construct a portable DataLoader with optional parallel prefetching."""
+    workers = max(0, int(num_workers))
+    kwargs = {
+        "dataset": dataset,
+        "batch_size": batch_size,
+        "shuffle": shuffle,
+        "num_workers": workers,
+        "pin_memory": torch.cuda.is_available(),
+    }
+    if workers:
+        kwargs.update(persistent_workers=True, prefetch_factor=2)
+    return DataLoader(**kwargs)
+
+
 def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
-                              max_train=2000, max_val=500):
-    """Build train/val/test loaders from the combined SAR + Kaggle + UAV datasets."""
+                              max_train=2000, max_val=500, num_workers=0,
+                              seed=42):
+    """Build source-balanced loaders from the SAR, aerial and UAV datasets."""
     download_dataset(data_dir)
     kaggle_root = download_kaggle_dataset()
     uav_root = download_uav_dataset()
@@ -344,37 +422,26 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
         target_size=target_size,
     )
 
-    train_full = _AugmentWrapper(ConcatDataset([gd_train, kg_train, uav_train]))
-    val_full = ConcatDataset([gd_val, uav_valid])
-    test_full = ConcatDataset([kg_test, uav_test])
+    train_base, train_counts = _source_balanced_subset(
+        [gd_train, kg_train, uav_train], max_train, seed
+    )
+    val_dataset, val_counts = _source_balanced_subset(
+        [gd_val, uav_valid], max_val, seed + 10
+    )
+    test_dataset, test_counts = _source_balanced_subset(
+        [kg_test, uav_test], 200, seed + 20
+    )
+    train_dataset = _AugmentWrapper(train_base)
 
-    gen = torch.Generator().manual_seed(42)
-
-    if max_train and len(train_full) > max_train:
-        train_dataset, _ = random_split(
-            train_full, [max_train, len(train_full) - max_train], generator=gen
-        )
-    else:
-        train_dataset = train_full
-
-    if max_val and len(val_full) > max_val:
-        val_dataset, _ = random_split(
-            val_full, [max_val, len(val_full) - max_val], generator=gen
-        )
-    else:
-        val_dataset = val_full
-
-    max_test = 200
-    if len(test_full) > max_test:
-        test_dataset, _ = random_split(
-            test_full, [max_test, len(test_full) - max_test], generator=gen
-        )
-    else:
-        test_dataset = test_full
-
-    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
-    val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
-    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False)
+    train_loader = _make_loader(
+        train_dataset, batch_size, shuffle=True, num_workers=num_workers
+    )
+    val_loader = _make_loader(
+        val_dataset, batch_size, shuffle=False, num_workers=num_workers
+    )
+    test_loader = _make_loader(
+        test_dataset, batch_size, shuffle=False, num_workers=num_workers
+    )
 
     return train_loader, val_loader, test_loader, {
         'train': len(train_dataset),
@@ -388,6 +455,11 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
             'uav_train': len(uav_train),
             'uav_valid': len(uav_valid),
             'uav_test': len(uav_test),
+        },
+        'selected_sources': {
+            'train': dict(zip(('gdrive', 'kaggle', 'uav'), train_counts)),
+            'val': dict(zip(('gdrive', 'uav'), val_counts)),
+            'test': dict(zip(('kaggle', 'uav'), test_counts)),
         },
     }
 
@@ -535,7 +607,7 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
                               max_train=2500, neg_frac=0.35, synth_frac=0.30,
                               max_clean_val=200, max_oil_test=200,
                               oil_val_per_source=150, kg_val_holdout=250,
-                              seed=42):
+                              seed=42, num_workers=0):
     """Class-balanced loaders that fix clean-water false positives.
 
     Unlike get_combined_data_loaders (which random-splits a 97.8%-oil corpus and
@@ -585,19 +657,21 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
     # fully-independent final test set.
     kg_val_slice, kg_train_pool = _split_holdout(kg_train, kg_val_holdout, seed + 7)
 
-    oil_pool = ConcatDataset([gd_train, kg_train_pool, uav_train])
-
     n_neg = int(round(max_train * neg_frac))
     n_oil = max_train - n_neg
     n_synth = int(round(n_neg * synth_frac))
     n_real = n_neg - n_synth
 
-    oil_sub = _subset(oil_pool, n_oil, seed)
+    oil_sub, oil_source_counts = _source_balanced_subset(
+        [gd_train, kg_train_pool, uav_train], n_oil, seed
+    )
     real_sub = _subset(clean_train_full, n_real, seed + 1)
     synth_sub = SyntheticCleanWaterDataset(n_synth, target_size, seed=seed + 1000)
 
     train_full = _AugmentWrapper(ConcatDataset([oil_sub, real_sub, synth_sub]))
-    train_loader = DataLoader(train_full, batch_size=batch_size, shuffle=True)
+    train_loader = _make_loader(
+        train_full, batch_size, shuffle=True, num_workers=num_workers
+    )
 
     # Source-stratified oil validation: equal cap per source so no single
     # distribution dominates the checkpoint-selection IoU.
@@ -611,11 +685,20 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
 
     return {
         "train": train_loader,
-        "oil_val": DataLoader(oil_val_sub, batch_size=batch_size, shuffle=False),
-        "clean_val": DataLoader(clean_val_sub, batch_size=batch_size, shuffle=False),
-        "oil_test": DataLoader(oil_test_sub, batch_size=batch_size, shuffle=False),
+        "oil_val": _make_loader(
+            oil_val_sub, batch_size, shuffle=False, num_workers=num_workers
+        ),
+        "clean_val": _make_loader(
+            clean_val_sub, batch_size, shuffle=False, num_workers=num_workers
+        ),
+        "oil_test": _make_loader(
+            oil_test_sub, batch_size, shuffle=False, num_workers=num_workers
+        ),
         "info": {
             "max_train": max_train, "n_oil": n_oil,
+            "oil_train_sources": dict(
+                zip(("gdrive", "kaggle", "uav"), oil_source_counts)
+            ),
             "n_real_neg": n_real, "n_synth_neg": n_synth,
             "neg_frac": neg_frac, "synth_frac": synth_frac,
             "oil_val": len(oil_val_sub),

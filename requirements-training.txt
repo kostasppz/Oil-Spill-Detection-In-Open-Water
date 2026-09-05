@@ -1,0 +1,8 @@
+-r requirements-common.txt
+
+# Training and development only. PyPI's Linux wheel includes CUDA support;
+# choose an official PyTorch platform index instead when a different accelerator
+# build is required.
+torch==2.13.0
+kagglehub==1.0.2
+pytest==9.0.2

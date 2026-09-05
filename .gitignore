@@ -1,9 +1,28 @@
-# Regenerable training data (re-downloaded from Kaggle on demand)
-data/
-
-# Python caches
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
 
-# DeepLabV3+ weights are fetched from Google Drive at runtime, not stored in the repo
+# Local tooling and operating-system files
+.idea/
+.vscode/
+.DS_Store
+
+# Secrets and local configuration
+.env
+.env.*
+.streamlit/secrets.toml
+
+# Regenerable datasets and training artifacts
+data/
+saved_models/candidates/
+results/retrain_progress.log
+
+# DeepLabV3+ weights are resolved from the verified remote artifact at runtime.
 saved_models/DeepLabV3plus.pth
