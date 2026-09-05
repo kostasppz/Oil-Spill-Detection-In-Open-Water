@@ -1,5 +1,9 @@
 import os
 import glob
+import math
+from functools import lru_cache
+from pathlib import Path
+
 import numpy as np
 import torch
 from torch.utils.data import Dataset, DataLoader, ConcatDataset, Subset, random_split
@@ -16,6 +20,285 @@ DEEP_SAR_DATASET = (
     "bitsandlayers/sar-oil-spill-segmentation-dataset-sos/versions/1"
 )
 DEEP_SAR_SENSORS = ("palsar", "sentinel")
+AERIAL_DATASET = "sanikakulk/oil-spill/versions/1"
+UAV_DATASET = "youssefahmedd03/oil-spill/versions/1"
+CLEAN_WATER_DATASET = "puneet6060/intel-image-classification/versions/2"
+
+# These immutable Kaggle versions were inventoried against their public file
+# manifests. Exact counts make a partial or stale cache fail before training.
+DEEP_SAR_EXPECTED_COUNTS = {
+    ("train", "palsar"): 3_101,
+    ("train", "sentinel"): 3_354,
+    ("test", "palsar"): 776,
+    ("test", "sentinel"): 839,
+}
+AERIAL_EXPECTED_COUNTS = {"train": 1_002, "test": 110}
+UAV_EXPECTED_COUNTS = {"train": 9_374, "valid": 181, "test": 56}
+CLEAN_WATER_EXPECTED_COUNTS = {"train": 2_274, "test": 510}
+
+
+class DatasetValidationError(RuntimeError):
+    """Raised when downloaded training data fails a preflight invariant."""
+
+
+def _examples(values, limit=3):
+    sample = sorted(values)[:limit]
+    return ", ".join(sample) + (" …" if len(values) > limit else "")
+
+
+def _index_files(directory, suffixes, source, role):
+    """Return a case-insensitive stem index for one flat dataset directory."""
+    root = Path(directory)
+    if not root.is_dir():
+        raise DatasetValidationError(
+            f"{source}: required {role} directory was not found: {root}"
+        )
+    suffixes = {suffix.lower() for suffix in suffixes}
+    files = sorted(
+        path for path in root.iterdir()
+        if path.is_file() and path.suffix.lower() in suffixes
+    )
+    if not files:
+        raise DatasetValidationError(
+            f"{source}: {role} directory contains no supported files: {root}"
+        )
+
+    indexed = {}
+    duplicates = []
+    for path in files:
+        key = path.stem.casefold()
+        if key in indexed:
+            duplicates.append(path.name)
+        else:
+            indexed[key] = path
+    if duplicates:
+        raise DatasetValidationError(
+            f"{source}: duplicate {role} filename stems: {_examples(duplicates)}"
+        )
+    return indexed
+
+
+def _paired_manifest(
+    image_dir,
+    label_dir,
+    *,
+    image_suffixes,
+    label_suffixes,
+    source,
+    expected_count=None,
+):
+    """Build an exact one-to-one image/label manifest and reject omissions."""
+    images = _index_files(image_dir, image_suffixes, source, "image")
+    labels = _index_files(label_dir, label_suffixes, source, "label")
+    missing = set(images) - set(labels)
+    orphaned = set(labels) - set(images)
+    if missing or orphaned:
+        details = []
+        if missing:
+            details.append(
+                f"{len(missing)} image(s) without labels ({_examples(missing)})"
+            )
+        if orphaned:
+            details.append(
+                f"{len(orphaned)} label(s) without images ({_examples(orphaned)})"
+            )
+        raise DatasetValidationError(f"{source}: " + "; ".join(details))
+
+    if expected_count is not None and len(images) != int(expected_count):
+        raise DatasetValidationError(
+            f"{source}: expected {int(expected_count):,} image/label pairs from "
+            f"the pinned dataset version, but found {len(images):,}. Clear the "
+            "KaggleHub cache and retry."
+        )
+    return tuple((str(images[key]), str(labels[key])) for key in sorted(images))
+
+
+def _sample_indices(length, maximum=12):
+    """Deterministic, evenly distributed indices for inexpensive decode checks."""
+    if length <= maximum:
+        return set(range(length))
+    return {
+        int(round(index * (length - 1) / (maximum - 1)))
+        for index in range(maximum)
+    }
+
+
+@lru_cache(maxsize=64)
+def _raster_manifest(
+    image_dir,
+    label_dir,
+    image_suffixes,
+    label_suffixes,
+    source,
+    expected_count=None,
+):
+    """Validate raster pairs and return their positive/clean-mask inventory."""
+    pairs = _paired_manifest(
+        image_dir,
+        label_dir,
+        image_suffixes=image_suffixes,
+        label_suffixes=label_suffixes,
+        source=source,
+        expected_count=expected_count,
+    )
+    verify_images = _sample_indices(len(pairs))
+    positive = 0
+    clean = 0
+    mask_flags = []
+    for index, (image_path, mask_path) in enumerate(pairs):
+        if os.path.getsize(image_path) <= 0 or os.path.getsize(mask_path) <= 0:
+            raise DatasetValidationError(
+                f"{source}: zero-byte image or mask in pair {Path(image_path).name}."
+            )
+        try:
+            with Image.open(image_path) as image:
+                image_size = image.size
+                if min(image_size) <= 0:
+                    raise ValueError("image has invalid dimensions")
+                if index in verify_images:
+                    image.verify()
+            with Image.open(mask_path) as mask:
+                mask_size = mask.size
+                grayscale = mask.convert("L")
+                extrema = grayscale.getextrema()
+        except (OSError, SyntaxError, ValueError) as exc:
+            raise DatasetValidationError(
+                f"{source}: unreadable image/mask pair {Path(image_path).name}: {exc}"
+            ) from exc
+        if image_size != mask_size:
+            raise DatasetValidationError(
+                f"{source}: image and mask dimensions differ for "
+                f"{Path(image_path).name} ({image_size} versus {mask_size})."
+            )
+        has_oil = bool(extrema and extrema[1] > 0)
+        mask_flags.append(has_oil)
+        positive += int(has_oil)
+        clean += int(not has_oil)
+
+    if positive == 0:
+        raise DatasetValidationError(
+            f"{source}: all {len(pairs):,} segmentation masks are empty."
+        )
+    return pairs, positive, clean, tuple(mask_flags)
+
+
+@lru_cache(maxsize=32_768)
+def _read_yolo_polygons(label_path, allowed_classes=(0,)):
+    """Parse one YOLO-segmentation label without silently dropping bad rows."""
+    path = Path(label_path)
+    if not path.is_file():
+        raise DatasetValidationError(f"UAV oil-spill: missing label file: {path}")
+
+    polygons = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise DatasetValidationError(
+            f"UAV oil-spill: unreadable label {path.name}: {exc}"
+        ) from exc
+    for line_number, raw_line in enumerate(lines, start=1):
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 7 or (len(parts) - 1) % 2:
+            raise DatasetValidationError(
+                f"UAV oil-spill: malformed polygon in {path.name}, line "
+                f"{line_number}. Expected class plus at least three x/y pairs."
+            )
+        try:
+            class_value = float(parts[0])
+            coordinates = tuple(float(value) for value in parts[1:])
+        except ValueError as exc:
+            raise DatasetValidationError(
+                f"UAV oil-spill: non-numeric label value in {path.name}, "
+                f"line {line_number}."
+            ) from exc
+        if not class_value.is_integer() or int(class_value) not in allowed_classes:
+            raise DatasetValidationError(
+                f"UAV oil-spill: unsupported class {parts[0]!r} in {path.name}, "
+                f"line {line_number}; the pinned corpus defines only class 0 (oilspill)."
+            )
+        if any(not math.isfinite(value) or value < 0.0 or value > 1.0
+               for value in coordinates):
+            raise DatasetValidationError(
+                f"UAV oil-spill: coordinates must be finite values in [0, 1] "
+                f"in {path.name}, line {line_number}."
+            )
+        polygons.append(tuple(zip(coordinates[0::2], coordinates[1::2])))
+    return tuple(polygons)
+
+
+@lru_cache(maxsize=16)
+def _yolo_manifest(image_dir, label_dir, source, expected_count=None):
+    """Validate every UAV label and a distributed sample of source images."""
+    pairs = _paired_manifest(
+        image_dir,
+        label_dir,
+        image_suffixes=(".jpg", ".jpeg", ".png"),
+        label_suffixes=(".txt",),
+        source=source,
+        expected_count=expected_count,
+    )
+    verify_images = _sample_indices(len(pairs))
+    positive = 0
+    polygons = 0
+    mask_flags = []
+    for index, (image_path, label_path) in enumerate(pairs):
+        if os.path.getsize(image_path) <= 0:
+            raise DatasetValidationError(
+                f"{source}: zero-byte image: {Path(image_path).name}."
+            )
+        if index in verify_images:
+            try:
+                with Image.open(image_path) as image:
+                    if min(image.size) <= 0:
+                        raise ValueError("image has invalid dimensions")
+                    image.verify()
+            except (OSError, SyntaxError, ValueError) as exc:
+                raise DatasetValidationError(
+                    f"{source}: unreadable image {Path(image_path).name}: {exc}"
+                ) from exc
+        parsed = _read_yolo_polygons(label_path)
+        mask_flags.append(bool(parsed))
+        positive += int(bool(parsed))
+        polygons += len(parsed)
+    if positive == 0:
+        raise DatasetValidationError(
+            f"{source}: every YOLO label is empty; no oil polygons were found."
+        )
+    return pairs, positive, len(pairs) - positive, polygons, tuple(mask_flags)
+
+
+@lru_cache(maxsize=16)
+def _clean_image_manifest(image_dir, source, expected_count=None):
+    """Validate a clean-water image directory before constructing zero masks."""
+    indexed = _index_files(
+        image_dir, (".jpg", ".jpeg", ".png"), source, "clean-water image"
+    )
+    paths = tuple(str(indexed[key]) for key in sorted(indexed))
+    if expected_count is not None and len(paths) != int(expected_count):
+        raise DatasetValidationError(
+            f"{source}: expected {int(expected_count):,} images from the pinned "
+            f"dataset version, but found {len(paths):,}. Clear the KaggleHub "
+            "cache and retry."
+        )
+    for index in _sample_indices(len(paths)):
+        path = paths[index]
+        if os.path.getsize(path) <= 0:
+            raise DatasetValidationError(
+                f"{source}: zero-byte clean-water image: {Path(path).name}."
+            )
+        try:
+            with Image.open(path) as image:
+                if min(image.size) <= 0:
+                    raise ValueError("image has invalid dimensions")
+                image.verify()
+        except (OSError, SyntaxError, ValueError) as exc:
+            raise DatasetValidationError(
+                f"{source}: unreadable clean-water image {Path(path).name}: {exc}"
+            ) from exc
+    return paths
 
 
 def _has_legacy_deep_sar_layout(data_dir):
@@ -88,7 +371,13 @@ def download_dataset(data_dir="data"):
 def download_kaggle_dataset():
     if not HAS_KAGGLEHUB:
         raise ImportError("kagglehub is not installed. Run: pip install kagglehub")
-    path = kagglehub.dataset_download("sanikakulk/oil-spill")
+    try:
+        path = kagglehub.dataset_download(AERIAL_DATASET)
+    except Exception as exc:
+        raise RuntimeError(
+            "The pinned aerial oil-spill dataset could not be downloaded from "
+            "Kaggle. Check network access and temporary storage, then retry."
+        ) from exc
     root = os.path.join(path, "oil-spill")
     if not os.path.exists(root):
         root = path
@@ -102,25 +391,48 @@ class KaggleOilSpillDataset(Dataset):
     indicates oil (binary segmentation).
     """
 
-    def __init__(self, image_dir, label_dir, target_size=64):
+    def __init__(
+        self,
+        image_dir,
+        label_dir,
+        target_size=64,
+        *,
+        source_name="Aerial oil-spill",
+        expected_count=None,
+    ):
         self.image_dir = image_dir
         self.label_dir = label_dir
         self.target_size = target_size
-        self.image_paths = sorted(glob.glob(os.path.join(image_dir, "*.jpg")))
+        pairs, positive, clean, mask_flags = _raster_manifest(
+            os.path.abspath(image_dir),
+            os.path.abspath(label_dir),
+            (".jpg", ".jpeg"),
+            (".png",),
+            source_name,
+            expected_count,
+        )
+        self.pairs = pairs
+        self.image_paths = [image_path for image_path, _ in pairs]
+        self.mask_flags = mask_flags
+        self.audit = {
+            "pairs": len(pairs),
+            "positive_masks": positive,
+            "clean_masks": clean,
+        }
 
     def __len__(self):
         return len(self.image_paths)
 
     def __getitem__(self, idx):
-        image_path = self.image_paths[idx]
-        name = os.path.splitext(os.path.basename(image_path))[0]
-        label_path = os.path.join(self.label_dir, name + ".png")
-
-        image = Image.open(image_path).convert('RGB')
-        mask = Image.open(label_path).convert('L')
-
-        image = image.resize((self.target_size, self.target_size), Image.BILINEAR)
-        mask = mask.resize((self.target_size, self.target_size), Image.NEAREST)
+        image_path, label_path = self.pairs[idx]
+        with Image.open(image_path) as source_image:
+            image = source_image.convert("RGB").resize(
+                (self.target_size, self.target_size), Image.Resampling.BILINEAR
+            )
+        with Image.open(label_path) as source_mask:
+            mask = source_mask.convert("L").resize(
+                (self.target_size, self.target_size), Image.Resampling.NEAREST
+            )
 
         image_array = np.array(image, dtype=np.float32) / 255.0
         mask_array = (np.array(mask, dtype=np.float32) > 0).astype(np.float32)
@@ -133,7 +445,13 @@ class KaggleOilSpillDataset(Dataset):
 def download_uav_dataset():
     if not HAS_KAGGLEHUB:
         raise ImportError("kagglehub is not installed. Run: pip install kagglehub")
-    return kagglehub.dataset_download("youssefahmedd03/oil-spill")
+    try:
+        return kagglehub.dataset_download(UAV_DATASET)
+    except Exception as exc:
+        raise RuntimeError(
+            "The pinned UAV oil-spill dataset could not be downloaded from "
+            "Kaggle. Check network access and temporary storage, then retry."
+        ) from exc
 
 
 class UAVOilSpillDataset(Dataset):
@@ -141,43 +459,55 @@ class UAVOilSpillDataset(Dataset):
 
     Labels are YOLO segmentation .txt files: each line is
     `class x1 y1 x2 y2 ...` with normalized polygon coordinates.
-    We rasterize all polygons (any class) as oil pixels into a binary mask.
+    The pinned corpus defines class 0 as ``oilspill``; every polygon is parsed
+    strictly and rasterized into a binary mask.
     """
 
-    def __init__(self, image_dir, label_dir, target_size=64):
+    def __init__(
+        self,
+        image_dir,
+        label_dir,
+        target_size=64,
+        *,
+        source_name="UAV oil-spill",
+        expected_count=None,
+    ):
         self.image_dir = image_dir
         self.label_dir = label_dir
         self.target_size = target_size
-        self.image_paths = sorted(glob.glob(os.path.join(image_dir, "*.jpg")))
+        pairs, positive, clean, polygon_count, mask_flags = _yolo_manifest(
+            os.path.abspath(image_dir),
+            os.path.abspath(label_dir),
+            source_name,
+            expected_count,
+        )
+        self.pairs = pairs
+        self.image_paths = [image_path for image_path, _ in pairs]
+        self.mask_flags = mask_flags
+        self.audit = {
+            "pairs": len(pairs),
+            "positive_masks": positive,
+            "clean_masks": clean,
+            "polygons": polygon_count,
+        }
 
     def __len__(self):
         return len(self.image_paths)
 
     def _polygons_to_mask(self, label_path, size):
         mask = Image.new("L", (size, size), 0)
-        if not os.path.exists(label_path):
-            return mask
         draw = ImageDraw.Draw(mask)
-        with open(label_path, "r") as f:
-            for line in f:
-                parts = line.strip().split()
-                if len(parts) < 7:
-                    continue
-                coords = list(map(float, parts[1:]))
-                pts = [(coords[i] * size, coords[i + 1] * size)
-                       for i in range(0, len(coords) - 1, 2)]
-                if len(pts) >= 3:
-                    draw.polygon(pts, fill=255)
+        for polygon in _read_yolo_polygons(label_path):
+            points = [(x * size, y * size) for x, y in polygon]
+            draw.polygon(points, fill=255)
         return mask
 
     def __getitem__(self, idx):
-        image_path = self.image_paths[idx]
-        name = os.path.splitext(os.path.basename(image_path))[0]
-        label_path = os.path.join(self.label_dir, name + ".txt")
-
-        image = Image.open(image_path).convert("RGB").resize(
-            (self.target_size, self.target_size), Image.BILINEAR
-        )
+        image_path, label_path = self.pairs[idx]
+        with Image.open(image_path) as source_image:
+            image = source_image.convert("RGB").resize(
+                (self.target_size, self.target_size), Image.Resampling.BILINEAR
+            )
         mask = self._polygons_to_mask(label_path, self.target_size)
 
         image_array = np.array(image, dtype=np.float32) / 255.0
@@ -189,27 +519,50 @@ class UAVOilSpillDataset(Dataset):
 
 
 class OilSpillDataset(Dataset):
-    def __init__(self, image_dir, mask_dir, transform=None, target_size=64):
+    def __init__(
+        self,
+        image_dir,
+        mask_dir,
+        transform=None,
+        target_size=64,
+        *,
+        source_name="Deep-SAR oil-spill",
+        expected_count=None,
+    ):
         self.image_dir = image_dir
         self.mask_dir = mask_dir
         self.transform = transform
         self.target_size = target_size
-        
-        self.image_paths = sorted(glob.glob(os.path.join(image_dir, "*.png")))
+        pairs, positive, clean, mask_flags = _raster_manifest(
+            os.path.abspath(image_dir),
+            os.path.abspath(mask_dir),
+            (".png",),
+            (".png",),
+            source_name,
+            expected_count,
+        )
+        self.pairs = pairs
+        self.image_paths = [image_path for image_path, _ in pairs]
+        self.mask_flags = mask_flags
+        self.audit = {
+            "pairs": len(pairs),
+            "positive_masks": positive,
+            "clean_masks": clean,
+        }
         
     def __len__(self):
         return len(self.image_paths)
     
     def __getitem__(self, idx):
-        image_path = self.image_paths[idx]
-        image_name = os.path.basename(image_path)
-        mask_path = os.path.join(self.mask_dir, image_name)
-        
-        image = Image.open(image_path).convert('RGB')
-        mask = Image.open(mask_path).convert('L')
-        
-        image = image.resize((self.target_size, self.target_size), Image.BILINEAR)
-        mask = mask.resize((self.target_size, self.target_size), Image.NEAREST)
+        image_path, mask_path = self.pairs[idx]
+        with Image.open(image_path) as source_image:
+            image = source_image.convert("RGB").resize(
+                (self.target_size, self.target_size), Image.Resampling.BILINEAR
+            )
+        with Image.open(mask_path) as source_mask:
+            mask = source_mask.convert("L").resize(
+                (self.target_size, self.target_size), Image.Resampling.NEAREST
+            )
         
         image_array = np.array(image, dtype=np.float32) / 255.0
         mask_array = np.array(mask, dtype=np.float32)
@@ -237,11 +590,13 @@ def _deep_sar_datasets(data_dir="data", target_size=64):
             os.path.join(root, "images", "train"),
             os.path.join(root, "masks", "train"),
             target_size=target_size,
+            source_name="Legacy Deep-SAR train",
         )
         holdout = OilSpillDataset(
             os.path.join(root, "images", "val"),
             os.path.join(root, "masks", "val"),
             target_size=target_size,
+            source_name="Legacy Deep-SAR validation",
         )
         source_counts = {
             "legacy_train": len(train),
@@ -253,6 +608,8 @@ def _deep_sar_datasets(data_dir="data", target_size=64):
                 os.path.join(root, "train", sensor, "image"),
                 os.path.join(root, "train", sensor, "label"),
                 target_size=target_size,
+                source_name=f"Deep-SAR train/{sensor}",
+                expected_count=DEEP_SAR_EXPECTED_COUNTS[("train", sensor)],
             )
             for sensor in DEEP_SAR_SENSORS
         ]
@@ -261,6 +618,8 @@ def _deep_sar_datasets(data_dir="data", target_size=64):
                 os.path.join(root, "test", sensor, "image"),
                 os.path.join(root, "test", sensor, "label"),
                 target_size=target_size,
+                source_name=f"Deep-SAR test/{sensor}",
+                expected_count=DEEP_SAR_EXPECTED_COUNTS[("test", sensor)],
             )
             for sensor in DEEP_SAR_SENSORS
         ]
@@ -315,6 +674,18 @@ def get_data_loaders(data_dir="data", batch_size=16, target_size=64, max_train=2
             [val_size, test_size],
             generator=torch.Generator().manual_seed(42)
         )
+
+    selected_audit = {
+        "train": _require_mask_inventory(
+            train_dataset, "Deep-SAR training", require_positive=True
+        ),
+        "validation": _require_mask_inventory(
+            val_dataset, "Deep-SAR validation", require_positive=True
+        ),
+        "test": _require_mask_inventory(
+            test_dataset, "Deep-SAR test", require_positive=True
+        ),
+    }
     
     train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True)
     val_loader = DataLoader(val_dataset, batch_size=batch_size, shuffle=False)
@@ -326,6 +697,7 @@ def get_data_loaders(data_dir="data", batch_size=16, target_size=64, max_train=2
         'test': len(test_dataset),
         'source': DEEP_SAR_DATASET,
         'source_counts': source_counts,
+        'preflight': {'status': 'passed', 'selected': selected_audit},
     }
 
 
@@ -370,18 +742,82 @@ class _AugmentWrapper(Dataset):
         return img, mask
 
 
-def _source_balanced_subset(datasets, total, seed):
+def _dataset_mask_flags(dataset):
+    """Resolve preflight mask-presence flags through dataset wrappers."""
+    if hasattr(dataset, "mask_flags"):
+        return tuple(bool(value) for value in dataset.mask_flags)
+    if isinstance(dataset, _AugmentWrapper):
+        return _dataset_mask_flags(dataset.base)
+    if isinstance(dataset, Subset):
+        base = _dataset_mask_flags(dataset.dataset)
+        if base is None:
+            return None
+        return tuple(base[int(index)] for index in dataset.indices)
+    if isinstance(dataset, ConcatDataset):
+        combined = []
+        for child in dataset.datasets:
+            flags = _dataset_mask_flags(child)
+            if flags is None:
+                return None
+            combined.extend(flags)
+        return tuple(combined)
+    return None
+
+
+def _require_mask_inventory(
+    dataset, split_name, *, require_positive=False, require_clean=False
+):
+    """Fail when a selected split cannot support its intended evaluation role."""
+    flags = _dataset_mask_flags(dataset)
+    if flags is None:
+        raise DatasetValidationError(
+            f"{split_name}: mask inventory is unavailable for preflight validation."
+        )
+    if not flags:
+        raise DatasetValidationError(f"{split_name}: selected dataset is empty.")
+    positive = sum(flags)
+    clean = len(flags) - positive
+    if require_positive and positive == 0:
+        raise DatasetValidationError(
+            f"{split_name}: selected samples contain no positive oil masks."
+        )
+    if require_clean and clean == 0:
+        raise DatasetValidationError(
+            f"{split_name}: selected samples contain no clean-water masks."
+        )
+    return {"samples": len(flags), "positive_masks": positive, "clean_masks": clean}
+
+
+def _source_balanced_subset(datasets, total, seed, source_names=None):
     """Sample an approximately equal number of items from each source.
 
     A plain random subset of a concatenated corpus lets the largest dataset
     dominate. Equal source quotas preserve SAR, aerial and UAV representation,
     while unused quota is redistributed when a source is too small.
     """
+    if not datasets:
+        raise DatasetValidationError("No dataset sources were supplied.")
     available = [len(dataset) for dataset in datasets]
+    names = list(
+        source_names
+        or [f"source {index + 1}" for index in range(len(datasets))]
+    )
+    if len(names) != len(datasets):
+        raise ValueError("source_names must contain one name for each dataset")
+    empty = [name for name, size in zip(names, available) if size <= 0]
+    if empty:
+        raise DatasetValidationError(
+            "Required dataset source(s) are empty: " + ", ".join(empty) + "."
+        )
     requested = (
         sum(available) if total is None or int(total) <= 0
         else min(int(total), sum(available))
     )
+    if requested < len(datasets):
+        raise DatasetValidationError(
+            f"A source-balanced subset needs at least {len(datasets)} samples; "
+            f"only {requested} were requested."
+        )
     counts = [0] * len(datasets)
     remaining = requested
 
@@ -406,13 +842,21 @@ def _source_balanced_subset(datasets, total, seed):
         for i, (dataset, count) in enumerate(zip(datasets, counts))
         if count > 0
     ]
-    if not subsets:
-        raise ValueError("Cannot create a source-balanced subset from empty datasets")
+    if not subsets or any(count <= 0 for count in counts):
+        raise DatasetValidationError(
+            "Source-balanced sampling failed to retain every required source."
+        )
     return ConcatDataset(subsets), counts
 
 
 def _make_loader(dataset, batch_size, shuffle, num_workers=0):
     """Construct a portable DataLoader with optional parallel prefetching."""
+    if len(dataset) <= 0:
+        raise DatasetValidationError(
+            "Cannot construct a DataLoader from an empty dataset."
+        )
+    if int(batch_size) <= 0:
+        raise ValueError("batch_size must be greater than zero")
     workers = max(0, int(num_workers))
     kwargs = {
         "dataset": dataset,
@@ -440,38 +884,63 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
         os.path.join(kaggle_root, "train", "images"),
         os.path.join(kaggle_root, "train", "labels"),
         target_size=target_size,
+        source_name="Aerial oil-spill train",
+        expected_count=AERIAL_EXPECTED_COUNTS["train"],
     )
     kg_test = KaggleOilSpillDataset(
         os.path.join(kaggle_root, "test", "images"),
         os.path.join(kaggle_root, "test", "labels"),
         target_size=target_size,
+        source_name="Aerial oil-spill test",
+        expected_count=AERIAL_EXPECTED_COUNTS["test"],
     )
     uav_train = UAVOilSpillDataset(
         os.path.join(uav_root, "train", "images"),
         os.path.join(uav_root, "train", "labels"),
         target_size=target_size,
+        source_name="UAV oil-spill train",
+        expected_count=UAV_EXPECTED_COUNTS["train"],
     )
     uav_valid = UAVOilSpillDataset(
         os.path.join(uav_root, "valid", "images"),
         os.path.join(uav_root, "valid", "labels"),
         target_size=target_size,
+        source_name="UAV oil-spill validation",
+        expected_count=UAV_EXPECTED_COUNTS["valid"],
     )
     uav_test = UAVOilSpillDataset(
         os.path.join(uav_root, "test", "images"),
         os.path.join(uav_root, "test", "labels"),
         target_size=target_size,
+        source_name="UAV oil-spill test",
+        expected_count=UAV_EXPECTED_COUNTS["test"],
     )
 
     train_base, train_counts = _source_balanced_subset(
-        [deep_sar_train, kg_train, uav_train], max_train, seed
+        [deep_sar_train, kg_train, uav_train], max_train, seed,
+        source_names=("Deep-SAR", "aerial", "UAV"),
     )
     val_dataset, val_counts = _source_balanced_subset(
-        [deep_sar_holdout, uav_valid], max_val, seed + 10
+        [deep_sar_holdout, uav_valid], max_val, seed + 10,
+        source_names=("Deep-SAR holdout", "UAV validation"),
     )
     test_dataset, test_counts = _source_balanced_subset(
-        [kg_test, uav_test], 200, seed + 20
+        [kg_test, uav_test], 200, seed + 20,
+        source_names=("aerial test", "UAV test"),
     )
     train_dataset = _AugmentWrapper(train_base)
+
+    selected_audit = {
+        "train": _require_mask_inventory(
+            train_dataset, "Combined training", require_positive=True
+        ),
+        "validation": _require_mask_inventory(
+            val_dataset, "Combined validation", require_positive=True
+        ),
+        "test": _require_mask_inventory(
+            test_dataset, "Combined test", require_positive=True
+        ),
+    }
 
     train_loader = _make_loader(
         train_dataset, batch_size, shuffle=True, num_workers=num_workers
@@ -502,6 +971,7 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
             'val': dict(zip(('deep_sar', 'uav'), val_counts)),
             'test': dict(zip(('kaggle', 'uav'), test_counts)),
         },
+        'preflight': {'status': 'passed', 'selected': selected_audit},
     }
 
 
@@ -515,7 +985,13 @@ def download_clean_water_dataset():
     """
     if not HAS_KAGGLEHUB:
         raise ImportError("kagglehub is not installed. Run: pip install kagglehub")
-    return kagglehub.dataset_download("puneet6060/intel-image-classification")
+    try:
+        return kagglehub.dataset_download(CLEAN_WATER_DATASET)
+    except Exception as exc:
+        raise RuntimeError(
+            "The pinned clean-water dataset could not be downloaded from Kaggle. "
+            "Check network access and temporary storage, then retry."
+        ) from exc
 
 
 def clean_water_dirs():
@@ -530,18 +1006,30 @@ def clean_water_dirs():
 class CleanWaterDataset(Dataset):
     """Real RGB clean-water photos as oil-spill NEGATIVES (all-zero masks)."""
 
-    def __init__(self, image_dir, target_size=64):
+    def __init__(
+        self,
+        image_dir,
+        target_size=64,
+        *,
+        source_name="Clean-water controls",
+        expected_count=None,
+    ):
         self.image_dir = image_dir
         self.target_size = target_size
-        self.image_paths = sorted(glob.glob(os.path.join(image_dir, "*.jpg")))
+        self.image_paths = _clean_image_manifest(
+            os.path.abspath(image_dir), source_name, expected_count
+        )
+        self.mask_flags = (False,) * len(self.image_paths)
+        self.audit = {"images": len(self.image_paths), "mask_policy": "all-zero"}
 
     def __len__(self):
         return len(self.image_paths)
 
     def __getitem__(self, idx):
-        image = Image.open(self.image_paths[idx]).convert("RGB").resize(
-            (self.target_size, self.target_size), Image.BILINEAR
-        )
+        with Image.open(self.image_paths[idx]) as source_image:
+            image = source_image.convert("RGB").resize(
+                (self.target_size, self.target_size), Image.Resampling.BILINEAR
+            )
         arr = np.array(image, dtype=np.float32) / 255.0
         img_t = torch.from_numpy(arr).permute(2, 0, 1)
         mask_t = torch.zeros(1, self.target_size, self.target_size, dtype=torch.float32)
@@ -611,8 +1099,11 @@ class SyntheticCleanWaterDataset(Dataset):
 
     def __init__(self, n, target_size=64, seed=1234):
         self.n = int(n)
+        if self.n < 0:
+            raise ValueError("Synthetic dataset size must not be negative")
         self.target_size = target_size
         self.seed = seed
+        self.mask_flags = (False,) * self.n
 
     def __len__(self):
         return self.n
@@ -636,10 +1127,32 @@ def _subset(ds, n, seed):
     return Subset(ds, idx)
 
 
+def _sample_exact(ds, n, seed):
+    """Select exactly ``n`` items, cycling with reshuffles when oversampling."""
+    n = int(n)
+    if n <= 0:
+        return Subset(ds, [])
+    available = len(ds)
+    if available <= 0:
+        raise DatasetValidationError(
+            "Cannot sample requested examples from an empty dataset."
+        )
+    generator = torch.Generator().manual_seed(seed)
+    indices = []
+    while len(indices) < n:
+        take = min(available, n - len(indices))
+        indices.extend(torch.randperm(available, generator=generator)[:take].tolist())
+    return Subset(ds, indices)
+
+
 def _split_holdout(ds, n_holdout, seed):
     """Deterministically split a dataset into (holdout, remainder) Subsets."""
     n = len(ds)
-    n_holdout = min(int(n_holdout), n)
+    n_holdout = int(n_holdout)
+    if n < 2 or n_holdout <= 0 or n_holdout >= n:
+        raise DatasetValidationError(
+            "A holdout split requires at least one sample on both sides."
+        )
     perm = torch.randperm(n, generator=torch.Generator().manual_seed(seed)).tolist()
     return Subset(ds, perm[:n_holdout]), Subset(ds, perm[n_holdout:])
 
@@ -663,6 +1176,22 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
       oil_test  : held-out oil test, for final IoU guard
     plus `info` describing the realized mix.
     """
+    max_train = int(max_train)
+    if max_train < 6:
+        raise DatasetValidationError(
+            "Balanced training requires at least 6 requested training images."
+        )
+    if int(batch_size) <= 0 or int(target_size) <= 0:
+        raise ValueError("batch_size and target_size must be greater than zero")
+    if not 0.0 < float(neg_frac) < 1.0:
+        raise ValueError("neg_frac must be between 0 and 1")
+    if not 0.0 <= float(synth_frac) < 1.0:
+        raise ValueError("synth_frac must be at least 0 and less than 1")
+    if any(int(value) <= 0 for value in (
+        max_clean_val, max_oil_test, oil_val_per_source, kg_val_holdout
+    )):
+        raise ValueError("validation, test and holdout sizes must be positive")
+
     deep_sar_train, deep_sar_holdout, deep_sar_counts = _deep_sar_datasets(
         data_dir=data_dir, target_size=target_size
     )
@@ -672,22 +1201,52 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
 
     kg_train = KaggleOilSpillDataset(
         os.path.join(kaggle_root, "train", "images"),
-        os.path.join(kaggle_root, "train", "labels"), target_size=target_size)
+        os.path.join(kaggle_root, "train", "labels"),
+        target_size=target_size,
+        source_name="Aerial oil-spill train",
+        expected_count=AERIAL_EXPECTED_COUNTS["train"],
+    )
     kg_test = KaggleOilSpillDataset(
         os.path.join(kaggle_root, "test", "images"),
-        os.path.join(kaggle_root, "test", "labels"), target_size=target_size)
+        os.path.join(kaggle_root, "test", "labels"),
+        target_size=target_size,
+        source_name="Aerial oil-spill test",
+        expected_count=AERIAL_EXPECTED_COUNTS["test"],
+    )
     uav_train = UAVOilSpillDataset(
         os.path.join(uav_root, "train", "images"),
-        os.path.join(uav_root, "train", "labels"), target_size=target_size)
+        os.path.join(uav_root, "train", "labels"),
+        target_size=target_size,
+        source_name="UAV oil-spill train",
+        expected_count=UAV_EXPECTED_COUNTS["train"],
+    )
     uav_valid = UAVOilSpillDataset(
         os.path.join(uav_root, "valid", "images"),
-        os.path.join(uav_root, "valid", "labels"), target_size=target_size)
+        os.path.join(uav_root, "valid", "labels"),
+        target_size=target_size,
+        source_name="UAV oil-spill validation",
+        expected_count=UAV_EXPECTED_COUNTS["valid"],
+    )
     uav_test = UAVOilSpillDataset(
         os.path.join(uav_root, "test", "images"),
-        os.path.join(uav_root, "test", "labels"), target_size=target_size)
+        os.path.join(uav_root, "test", "labels"),
+        target_size=target_size,
+        source_name="UAV oil-spill test",
+        expected_count=UAV_EXPECTED_COUNTS["test"],
+    )
 
-    clean_train_full = CleanWaterDataset(sea_train_dir, target_size=target_size)
-    clean_holdout = CleanWaterDataset(sea_holdout_dir, target_size=target_size)
+    clean_train_full = CleanWaterDataset(
+        sea_train_dir,
+        target_size=target_size,
+        source_name="Intel sea-class train",
+        expected_count=CLEAN_WATER_EXPECTED_COUNTS["train"],
+    )
+    clean_holdout = CleanWaterDataset(
+        sea_holdout_dir,
+        target_size=target_size,
+        source_name="Intel sea-class test",
+        expected_count=CLEAN_WATER_EXPECTED_COUNTS["test"],
+    )
 
     # Carve a Kaggle validation slice OUT of kg_train so the selection signal
     # sees all three oil sources (Deep-SAR/Kaggle/UAV); kg_test stays a clean,
@@ -698,14 +1257,25 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
     n_oil = max_train - n_neg
     n_synth = int(round(n_neg * synth_frac))
     n_real = n_neg - n_synth
+    if n_oil < 3 or n_real < 1:
+        raise DatasetValidationError(
+            "The requested mix must retain all three oil sources and at least "
+            "one real clean-water example."
+        )
 
     oil_sub, oil_source_counts = _source_balanced_subset(
-        [deep_sar_train, kg_train_pool, uav_train], n_oil, seed
+        [deep_sar_train, kg_train_pool, uav_train], n_oil, seed,
+        source_names=("Deep-SAR", "aerial", "UAV"),
     )
-    real_sub = _subset(clean_train_full, n_real, seed + 1)
+    real_sub = _sample_exact(clean_train_full, n_real, seed + 1)
     synth_sub = SyntheticCleanWaterDataset(n_synth, target_size, seed=seed + 1000)
 
     train_full = _AugmentWrapper(ConcatDataset([oil_sub, real_sub, synth_sub]))
+    if len(train_full) != max_train:
+        raise DatasetValidationError(
+            f"Training mix construction produced {len(train_full):,} items instead "
+            f"of the requested {max_train:,}."
+        )
     train_loader = _make_loader(
         train_full, batch_size, shuffle=True, num_workers=num_workers
     )
@@ -721,6 +1291,23 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
 
     clean_val_sub = _subset(clean_holdout, max_clean_val, seed + 3)
     oil_test_sub = _subset(ConcatDataset([kg_test, uav_test]), max_oil_test, seed + 4)
+    selected_audit = {
+        "train": _require_mask_inventory(
+            train_full,
+            "Balanced training",
+            require_positive=True,
+            require_clean=True,
+        ),
+        "oil_validation": _require_mask_inventory(
+            oil_val_sub, "Oil validation", require_positive=True
+        ),
+        "clean_validation": _require_mask_inventory(
+            clean_val_sub, "Clean-water validation", require_clean=True
+        ),
+        "oil_test": _require_mask_inventory(
+            oil_test_sub, "Oil test", require_positive=True
+        ),
+    }
 
     return {
         "train": train_loader,
@@ -739,8 +1326,11 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
                 zip(("deep_sar", "kaggle", "uav"), oil_source_counts)
             ),
             "deep_sar_source": DEEP_SAR_DATASET,
+            "aerial_source": AERIAL_DATASET,
+            "uav_source": UAV_DATASET,
+            "clean_water_source": CLEAN_WATER_DATASET,
             "deep_sar_domains": deep_sar_counts,
-            "n_real_neg": n_real, "n_synth_neg": n_synth,
+            "n_real_neg": len(real_sub), "n_synth_neg": len(synth_sub),
             "neg_frac": neg_frac, "synth_frac": synth_frac,
             "oil_val": len(oil_val_sub),
             "oil_val_sources": {
@@ -751,6 +1341,17 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
             "clean_val": len(clean_val_sub), "oil_test": len(oil_test_sub),
             "clean_train_available": len(clean_train_full),
             "clean_holdout_available": len(clean_holdout),
+            "preflight": {
+                "status": "passed",
+                "selected": selected_audit,
+                "aerial_train": kg_train.audit,
+                "aerial_test": kg_test.audit,
+                "uav_train": uav_train.audit,
+                "uav_validation": uav_valid.audit,
+                "uav_test": uav_test.audit,
+                "clean_train": clean_train_full.audit,
+                "clean_holdout": clean_holdout.audit,
+            },
         },
     }
 

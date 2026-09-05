@@ -1541,21 +1541,25 @@ def page_retrain():
                     batch_size=batch_size,
                     max_train=max_train,
                     workers=0,
+                    audit=audit,
                 )
                 train_loader = loaders["train"]
                 validation_loader = loaders["validation"]
                 test_loader = loaders["test"]
                 dataset_summary.update(vars(audit))
-                if audit.validation_positive == 0:
-                    dataset_summary["warning"] = (
-                        "The validation split contains no positive oil masks, so "
-                        "recall and overlap cannot be estimated."
-                    )
-                elif audit.validation_clean == 0:
+                if audit.validation_clean == 0:
                     dataset_summary["warning"] = (
                         "The validation split contains no clean-water images, so its "
                         "false-positive rate cannot be estimated."
                     )
+            if len(train_loader.dataset) <= 0 or len(validation_loader.dataset) <= 0:
+                raise ValueError(
+                    "Dataset preflight failed: training and validation must not be empty."
+                )
+            status.write(
+                "Dataset preflight passed: required sources are populated, "
+                "labels are paired and positive oil masks are present."
+            )
             status.write(f"Training batches: {len(train_loader):,}")
             status.write(f"Validation batches: {len(validation_loader):,}")
             if dataset_summary.get("warning"):
@@ -2603,6 +2607,9 @@ def page_about():
           detections require sufficient model agreement.
         - **Quality control:** blur, contrast, exposure, glare and resolution
           checks identify images that need a better capture before interpretation.
+        - **Dataset preflight:** pinned source counts, exact image/label pairing,
+          mask dimensions, positive-mask presence and all UAV polygon values are
+          validated before an optimizer can start.
         - **Post-processing:** morphological opening + closing and a minimum
           connected-component area filter remove small specks before the
           contour is drawn.
@@ -2621,7 +2628,8 @@ def page_about():
           imagery, 9,374 train / 181 val / 56 test, YOLO-polygon labels
           rasterised to binary masks.
         - 🌊  **Intel image classification / sea class** — independent RGB
-          clean-water photographs used as negative controls in balanced runs.
+          clean-water photographs used as negative controls in balanced runs,
+          with 2,274 train and 510 held-out images from pinned version 2.
 
         Splits are kept **source-clean** — train, val and test never share
         official partitions — so reported scores reflect honest generalisation.

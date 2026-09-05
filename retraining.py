@@ -22,7 +22,7 @@ import numpy as np
 from PIL import Image, ImageOps
 import torch
 import torch.nn.functional as F
-from torch.utils.data import DataLoader, Dataset, Subset
+from torch.utils.data import DataLoader, Dataset
 
 
 IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
@@ -209,19 +209,58 @@ def discover_dataset_pairs(root: str | Path):
     return found
 
 
-def _mask_has_oil(path: Path) -> bool:
-    with Image.open(path) as image:
-        array = np.asarray(image.convert("L"))
-    return bool(np.any(array > 0))
+def _inspect_image_mask_pair(image_path: Path, mask_path: Path) -> bool:
+    """Fully decode one uploaded pair, verify alignment and report oil pixels."""
+    if image_path.stat().st_size <= 0 or mask_path.stat().st_size <= 0:
+        raise ValueError(
+            f"Zero-byte image or mask found in pair: {image_path.name}."
+        )
+    try:
+        with Image.open(image_path) as image:
+            image = ImageOps.exif_transpose(image)
+            image.load()
+            image_size = image.size
+        with Image.open(mask_path) as mask:
+            mask_size = mask.size
+            mask_array = np.asarray(mask.convert("L"))
+    except (OSError, SyntaxError, ValueError) as exc:
+        raise ValueError(
+            f"Unreadable image/mask pair {image_path.name}: {exc}"
+        ) from exc
+    if min(image_size) <= 0 or min(mask_size) <= 0:
+        raise ValueError(f"Invalid image dimensions in pair: {image_path.name}.")
+    if image_size != mask_size:
+        raise ValueError(
+            f"Image and mask dimensions differ for {image_path.name}: "
+            f"{image_size} versus {mask_size}."
+        )
+    return bool(np.any(mask_array > 0))
 
 
 def audit_dataset(pairs) -> DatasetAudit:
-    """Count positive/clean masks and create a reproducible dataset fingerprint."""
+    """Decode, align and inventory every uploaded pair before model training."""
     train = pairs["train"]
     validation = pairs["validation"]
     test = pairs.get("test", [])
-    train_positive = sum(_mask_has_oil(mask) for _, mask in train)
-    val_positive = sum(_mask_has_oil(mask) for _, mask in validation)
+    positivity = {}
+    for split_name, split in (
+        ("train", train), ("validation", validation), ("test", test)
+    ):
+        positivity[split_name] = [
+            _inspect_image_mask_pair(image, mask) for image, mask in split
+        ]
+    train_positive = sum(positivity["train"])
+    val_positive = sum(positivity["validation"])
+    if train_positive == 0:
+        raise ValueError(
+            "Every training mask is empty. Add correctly labelled oil examples "
+            "before retraining."
+        )
+    if val_positive == 0:
+        raise ValueError(
+            "Every validation mask is empty. A positive validation example is "
+            "required for IoU, recall and threshold calibration."
+        )
     digest = hashlib.sha256()
     for split in (train, validation, test):
         for image, mask in split:
@@ -291,6 +330,10 @@ class PairedSegmentationDataset(Dataset):
 
 
 def _loader(dataset, batch_size: int, shuffle: bool, workers: int, seed: int):
+    if dataset is None or len(dataset) <= 0:
+        raise ValueError("Cannot construct a training loader from an empty dataset.")
+    if int(batch_size) <= 0:
+        raise ValueError("batch_size must be greater than zero")
     workers = max(0, int(workers))
     kwargs = {
         "batch_size": int(batch_size),
@@ -311,16 +354,35 @@ def build_uploaded_loaders(
     max_train: int | None = None,
     workers: int = 0,
     seed: int = 42,
+    audit: DatasetAudit | None = None,
 ):
     """Build deterministic loaders from an audited uploaded dataset."""
-    train_dataset = PairedSegmentationDataset(
-        pairs["train"], target_size=target_size, augment=True
-    )
-    if max_train and len(train_dataset) > int(max_train):
+    audit = audit or audit_dataset(pairs)
+    if audit.train_images <= 0 or audit.validation_images <= 0:
+        raise ValueError("Training and validation datasets must not be empty.")
+    if audit.train_positive <= 0 or audit.validation_positive <= 0:
+        raise ValueError(
+            "Training and validation must each contain labelled oil pixels."
+        )
+    if max_train is not None and int(max_train) <= 0:
+        raise ValueError("max_train must be greater than zero")
+    selected_train_pairs = list(pairs["train"])
+    if max_train and len(selected_train_pairs) > int(max_train):
         indices = torch.randperm(
-            len(train_dataset), generator=torch.Generator().manual_seed(seed)
+            len(selected_train_pairs), generator=torch.Generator().manual_seed(seed)
         )[: int(max_train)].tolist()
-        train_dataset = Subset(train_dataset, indices)
+        selected_train_pairs = [selected_train_pairs[index] for index in indices]
+    if not any(
+        _inspect_image_mask_pair(image, mask)
+        for image, mask in selected_train_pairs
+    ):
+        raise ValueError(
+            "The selected training subset contains no labelled oil pixels. "
+            "Increase the maximum training images or rebalance the split."
+        )
+    train_dataset = PairedSegmentationDataset(
+        selected_train_pairs, target_size=target_size, augment=True
+    )
     validation_dataset = PairedSegmentationDataset(
         pairs["validation"], target_size=target_size, augment=False
     )
@@ -433,6 +495,8 @@ def _metric_record(tp, fp, fn, tn, clean_total, clean_false_positive):
 @torch.inference_mode()
 def evaluate_thresholds(model, loader, device, thresholds=THRESHOLD_GRID):
     """Evaluate several thresholds in one validation pass."""
+    if loader is None or len(loader) <= 0 or len(loader.dataset) <= 0:
+        raise ValueError("Threshold evaluation requires a non-empty dataset.")
     model.eval()
     thresholds = tuple(float(value) for value in thresholds)
     totals = {
@@ -483,6 +547,15 @@ def train_candidate(
     device=None,
 ):
     """Train and restore the best validation-selected candidate checkpoint."""
+    if train_loader is None or len(train_loader) <= 0 or len(train_loader.dataset) <= 0:
+        raise ValueError("Candidate training requires a non-empty training dataset.")
+    if (validation_loader is None or len(validation_loader) <= 0
+            or len(validation_loader.dataset) <= 0):
+        raise ValueError("Candidate training requires a non-empty validation dataset.")
+    if int(config.epochs) <= 0:
+        raise ValueError("epochs must be greater than zero")
+    if float(config.learning_rate) <= 0:
+        raise ValueError("learning_rate must be greater than zero")
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(config.seed)
     np.random.seed(config.seed)
@@ -550,6 +623,9 @@ def train_candidate(
             scheduler.step()
             running_loss += float(loss.detach().cpu())
             batches += 1
+
+        if batches == 0:
+            raise RuntimeError("Training loader produced no batches.")
 
         metrics, _ = evaluate_thresholds(model, validation_loader, device)
         record = {

@@ -2,7 +2,9 @@
 
 from pathlib import Path
 
+from PIL import Image
 import pytest
+import torch
 
 import dataset
 
@@ -24,7 +26,31 @@ def _touch_layout(root: Path, *, legacy: bool = False):
         )
     for directory in directories:
         directory.mkdir(parents=True, exist_ok=True)
-        (directory / "sample.png").touch()
+        is_mask = "label" in directory.parts or "masks" in directory.parts
+        image = Image.new("L" if is_mask else "RGB", (12, 12), 255 if is_mask else 80)
+        image.save(directory / "sample.png")
+
+
+def _write_raster_pair(image_dir, mask_dir, name="sample", mask_value=255):
+    image_dir.mkdir(parents=True, exist_ok=True)
+    mask_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (12, 12), 80).save(image_dir / f"{name}.png")
+    Image.new("L", (12, 12), mask_value).save(mask_dir / f"{name}.png")
+
+
+def _write_uav_pair(image_dir, label_dir, name="sample", label=None):
+    image_dir.mkdir(parents=True, exist_ok=True)
+    label_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (12, 12), 80).save(image_dir / f"{name}.jpg")
+    if label is not None:
+        (label_dir / f"{name}.txt").write_text(label, encoding="utf-8")
+
+
+def _write_aerial_pair(image_dir, mask_dir, name="sample", mask_value=255):
+    image_dir.mkdir(parents=True, exist_ok=True)
+    mask_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (12, 12), 80).save(image_dir / f"{name}.jpg")
+    Image.new("L", (12, 12), mask_value).save(mask_dir / f"{name}.png")
 
 
 def test_resolve_versioned_deep_sar_layout(tmp_path):
@@ -51,6 +77,13 @@ def test_builds_both_sensor_domains_without_copying(monkeypatch, tmp_path):
     _touch_layout(tmp_path)
     root = tmp_path / "dataset"
     monkeypatch.setattr(dataset, "download_dataset", lambda _data_dir: str(root))
+    monkeypatch.setattr(
+        dataset,
+        "DEEP_SAR_EXPECTED_COUNTS",
+        {(split, sensor): 1
+         for split in ("train", "test")
+         for sensor in dataset.DEEP_SAR_SENSORS},
+    )
 
     train, holdout, counts = dataset._deep_sar_datasets(target_size=64)
 
@@ -61,4 +94,227 @@ def test_builds_both_sensor_domains_without_copying(monkeypatch, tmp_path):
         "sentinel_train": 1,
         "palsar_holdout": 1,
         "sentinel_holdout": 1,
+    }
+
+
+def test_raster_dataset_rejects_unmatched_labels(tmp_path):
+    images = tmp_path / "images"
+    masks = tmp_path / "masks"
+    _write_raster_pair(images, masks, "paired")
+    Image.new("RGB", (12, 12), 80).save(images / "missing.png")
+
+    with pytest.raises(dataset.DatasetValidationError, match="without labels"):
+        dataset.OilSpillDataset(images, masks, source_name="test raster")
+
+
+def test_raster_dataset_rejects_all_empty_masks(tmp_path):
+    images = tmp_path / "images"
+    masks = tmp_path / "masks"
+    _write_raster_pair(images, masks, mask_value=0)
+
+    with pytest.raises(dataset.DatasetValidationError, match="masks are empty"):
+        dataset.OilSpillDataset(images, masks, source_name="test raster")
+
+
+def test_raster_dataset_rejects_dimension_mismatch(tmp_path):
+    images = tmp_path / "images"
+    masks = tmp_path / "masks"
+    _write_raster_pair(images, masks)
+    Image.new("L", (8, 8), 255).save(masks / "sample.png")
+
+    with pytest.raises(dataset.DatasetValidationError, match="dimensions differ"):
+        dataset.OilSpillDataset(images, masks, source_name="test raster")
+
+
+def test_uav_dataset_rejects_missing_label_instead_of_making_clean_mask(tmp_path):
+    images = tmp_path / "images"
+    labels = tmp_path / "labels"
+    valid = "0 0.1 0.1 0.9 0.1 0.9 0.9\n"
+    _write_uav_pair(images, labels, "paired", valid)
+    _write_uav_pair(images, labels, "missing", None)
+
+    with pytest.raises(dataset.DatasetValidationError, match="without labels"):
+        dataset.UAVOilSpillDataset(images, labels)
+
+
+@pytest.mark.parametrize(
+    "label, message",
+    [
+        ("1 0.1 0.1 0.9 0.1 0.9 0.9\n", "unsupported class"),
+        ("0 0.1 0.1 1.2 0.1 0.9 0.9\n", "coordinates must"),
+        ("0 0.1 0.1 0.9 0.1\n", "malformed polygon"),
+    ],
+)
+def test_uav_dataset_rejects_malformed_polygons(tmp_path, label, message):
+    images = tmp_path / message.replace(" ", "_") / "images"
+    labels = tmp_path / message.replace(" ", "_") / "labels"
+    _write_uav_pair(images, labels, label=label)
+
+    with pytest.raises(dataset.DatasetValidationError, match=message):
+        dataset.UAVOilSpillDataset(images, labels)
+
+
+def test_clean_water_dataset_rejects_empty_directory(tmp_path):
+    empty = tmp_path / "sea"
+    empty.mkdir()
+
+    with pytest.raises(dataset.DatasetValidationError, match="contains no"):
+        dataset.CleanWaterDataset(empty)
+
+
+def test_raster_reader_returns_aligned_binary_tensors(tmp_path):
+    images = tmp_path / "raster" / "images"
+    masks = tmp_path / "raster" / "masks"
+    _write_raster_pair(images, masks)
+
+    image, mask = dataset.OilSpillDataset(
+        images, masks, target_size=8, source_name="test raster"
+    )[0]
+
+    assert image.shape == (3, 8, 8)
+    assert mask.shape == (1, 8, 8)
+    assert torch.equal(torch.unique(mask), torch.tensor([1.0]))
+
+
+def test_uav_reader_rasterizes_valid_oilspill_polygon(tmp_path):
+    images = tmp_path / "uav" / "images"
+    labels = tmp_path / "uav" / "labels"
+    _write_uav_pair(
+        images,
+        labels,
+        label="0 0.25 0.25 0.75 0.25 0.75 0.75 0.25 0.75\n",
+    )
+
+    image, mask = dataset.UAVOilSpillDataset(
+        images, labels, target_size=16
+    )[0]
+
+    assert image.shape == (3, 16, 16)
+    assert mask.shape == (1, 16, 16)
+    assert 0 < int(mask.sum()) < mask.numel()
+
+
+def test_clean_water_reader_always_returns_an_empty_mask(tmp_path):
+    sea = tmp_path / "sea"
+    sea.mkdir()
+    Image.new("RGB", (12, 12), 80).save(sea / "water.jpg")
+
+    image, mask = dataset.CleanWaterDataset(sea, target_size=8)[0]
+
+    assert image.shape == (3, 8, 8)
+    assert mask.shape == (1, 8, 8)
+    assert int(mask.sum()) == 0
+
+
+def test_all_public_dataset_handles_are_version_pinned():
+    handles = (
+        dataset.DEEP_SAR_DATASET,
+        dataset.AERIAL_DATASET,
+        dataset.UAV_DATASET,
+        dataset.CLEAN_WATER_DATASET,
+    )
+    assert all("/versions/" in handle for handle in handles)
+
+
+def test_selected_split_rejects_an_all_clean_subset(tmp_path):
+    images = tmp_path / "selected" / "images"
+    masks = tmp_path / "selected" / "masks"
+    _write_raster_pair(images, masks, "oil", mask_value=255)
+    _write_raster_pair(images, masks, "clean", mask_value=0)
+    source = dataset.OilSpillDataset(
+        images, masks, source_name="selected source"
+    )
+    clean_index = next(
+        index for index, flag in enumerate(source.mask_flags) if not flag
+    )
+    selected = dataset.Subset(source, [clean_index])
+
+    with pytest.raises(dataset.DatasetValidationError, match="no positive"):
+        dataset._require_mask_inventory(
+            selected, "selected validation", require_positive=True
+        )
+
+
+def test_balanced_loader_runs_complete_preflight_and_preserves_mix(
+    monkeypatch, tmp_path
+):
+    deep_root = tmp_path / "deep"
+    for split in ("train", "test"):
+        for sensor in dataset.DEEP_SAR_SENSORS:
+            for index in range(2):
+                _write_raster_pair(
+                    deep_root / split / sensor / "image",
+                    deep_root / split / sensor / "label",
+                    name=f"sample_{index}",
+                )
+
+    aerial_root = tmp_path / "aerial"
+    for split, count in (("train", 4), ("test", 2)):
+        for index in range(count):
+            _write_aerial_pair(
+                aerial_root / split / "images",
+                aerial_root / split / "labels",
+                name=f"sample_{index}",
+            )
+
+    uav_root = tmp_path / "uav"
+    polygon = "0 0.2 0.2 0.8 0.2 0.8 0.8 0.2 0.8\n"
+    for split, count in (("train", 3), ("valid", 2), ("test", 2)):
+        for index in range(count):
+            _write_uav_pair(
+                uav_root / split / "images",
+                uav_root / split / "labels",
+                name=f"sample_{index}",
+                label=polygon,
+            )
+
+    clean_train = tmp_path / "clean" / "train"
+    clean_test = tmp_path / "clean" / "test"
+    for root in (clean_train, clean_test):
+        root.mkdir(parents=True)
+        for index in range(2):
+            Image.new("RGB", (12, 12), 80).save(root / f"water_{index}.jpg")
+
+    monkeypatch.setattr(dataset, "download_dataset", lambda _data_dir: str(deep_root))
+    monkeypatch.setattr(dataset, "download_kaggle_dataset", lambda: str(aerial_root))
+    monkeypatch.setattr(dataset, "download_uav_dataset", lambda: str(uav_root))
+    monkeypatch.setattr(
+        dataset, "clean_water_dirs", lambda: (str(clean_train), str(clean_test))
+    )
+    monkeypatch.setattr(
+        dataset,
+        "DEEP_SAR_EXPECTED_COUNTS",
+        {(split, sensor): 2
+         for split in ("train", "test")
+         for sensor in dataset.DEEP_SAR_SENSORS},
+    )
+    monkeypatch.setattr(dataset, "AERIAL_EXPECTED_COUNTS", {"train": 4, "test": 2})
+    monkeypatch.setattr(
+        dataset, "UAV_EXPECTED_COUNTS", {"train": 3, "valid": 2, "test": 2}
+    )
+    monkeypatch.setattr(
+        dataset, "CLEAN_WATER_EXPECTED_COUNTS", {"train": 2, "test": 2}
+    )
+
+    result = dataset.get_balanced_data_loaders(
+        batch_size=2,
+        target_size=8,
+        max_train=12,
+        neg_frac=0.5,
+        synth_frac=0.5,
+        max_clean_val=1,
+        max_oil_test=2,
+        oil_val_per_source=1,
+        kg_val_holdout=1,
+        seed=42,
+    )
+
+    assert len(result["train"].dataset) == 12
+    assert result["info"]["n_real_neg"] == 3
+    assert result["info"]["n_synth_neg"] == 3
+    assert result["info"]["preflight"]["status"] == "passed"
+    assert result["info"]["preflight"]["selected"]["train"] == {
+        "samples": 12,
+        "positive_masks": 6,
+        "clean_masks": 6,
     }

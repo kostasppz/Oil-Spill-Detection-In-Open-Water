@@ -15,24 +15,35 @@ from torch.utils.data import DataLoader, TensorDataset
 import retraining as rt
 
 
-def _png_bytes(value, rgb=True):
-    array = np.full((12, 12, 3) if rgb else (12, 12), value, dtype=np.uint8)
+def _png_bytes(value, rgb=True, size=12):
+    array = np.full((size, size, 3) if rgb else (size, size), value, dtype=np.uint8)
     buffer = BytesIO()
     Image.fromarray(array).save(buffer, format="PNG")
     return buffer.getvalue()
 
 
-def _dataset_zip(extra_member=None):
+def _dataset_zip(
+    extra_member=None, *, all_clean=False, corrupt_image=False,
+    mismatched_mask=False, clean_validation=False,
+):
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for split, count in (("train", 4), ("val", 2), ("test", 1)):
             for index in range(count):
                 archive.writestr(
-                    f"study/images/{split}/sample_{index}.png", _png_bytes(80 + index)
+                    f"study/images/{split}/sample_{index}.png",
+                    (b"not an image" if corrupt_image and split == "train" and index == 0
+                     else _png_bytes(80 + index)),
                 )
                 archive.writestr(
                     f"study/masks/{split}/sample_{index}.png",
-                    _png_bytes(255 if index % 2 else 0, rgb=False),
+                    _png_bytes(
+                        (0 if all_clean or (clean_validation and split == "val")
+                         else (255 if index % 2 else 0)),
+                        rgb=False,
+                        size=(8 if mismatched_mask and split == "train" and index == 0
+                              else 12),
+                    ),
                 )
         if extra_member:
             archive.writestr(extra_member, b"unsafe")
@@ -56,6 +67,62 @@ def test_archive_path_traversal_is_rejected(tmp_path):
     with pytest.raises(ValueError, match="unsafe file path"):
         rt.extract_dataset_archive(_dataset_zip("../escape.txt"), tmp_path / "data")
     assert not (tmp_path / "escape.txt").exists()
+
+
+def test_uploaded_dataset_rejects_all_empty_oil_masks(tmp_path):
+    root = rt.extract_dataset_archive(
+        _dataset_zip(all_clean=True), tmp_path / "dataset"
+    )
+    pairs = rt.discover_dataset_pairs(root)
+
+    with pytest.raises(ValueError, match="Every training mask is empty"):
+        rt.audit_dataset(pairs)
+
+
+def test_uploaded_dataset_rejects_validation_without_oil_masks(tmp_path):
+    root = rt.extract_dataset_archive(
+        _dataset_zip(clean_validation=True), tmp_path / "dataset"
+    )
+    pairs = rt.discover_dataset_pairs(root)
+
+    with pytest.raises(ValueError, match="Every validation mask is empty"):
+        rt.audit_dataset(pairs)
+
+
+def test_uploaded_dataset_rejects_corrupt_images_before_training(tmp_path):
+    root = rt.extract_dataset_archive(
+        _dataset_zip(corrupt_image=True), tmp_path / "dataset"
+    )
+    pairs = rt.discover_dataset_pairs(root)
+
+    with pytest.raises(ValueError, match="Unreadable image/mask pair"):
+        rt.audit_dataset(pairs)
+
+
+def test_uploaded_dataset_rejects_misaligned_mask_dimensions(tmp_path):
+    root = rt.extract_dataset_archive(
+        _dataset_zip(mismatched_mask=True), tmp_path / "dataset"
+    )
+    pairs = rt.discover_dataset_pairs(root)
+
+    with pytest.raises(ValueError, match="dimensions differ"):
+        rt.audit_dataset(pairs)
+
+
+def test_uploaded_subset_rejects_selection_without_positive_masks(tmp_path):
+    root = rt.extract_dataset_archive(_dataset_zip(), tmp_path / "dataset")
+    pairs = rt.discover_dataset_pairs(root)
+    audit = rt.audit_dataset(pairs)
+
+    with pytest.raises(ValueError, match="selected training subset"):
+        rt.build_uploaded_loaders(
+            pairs,
+            target_size=16,
+            batch_size=1,
+            max_train=1,
+            seed=42,
+            audit=audit,
+        )
 
 
 def test_robust_loss_is_finite_and_differentiable():
@@ -98,3 +165,20 @@ def test_candidate_training_calibrates_and_serializes_checkpoint():
     state = torch.load(BytesIO(rt.checkpoint_bytes(result["model"])), weights_only=True)
     assert set(state) == set(result["model"].state_dict())
 
+
+def test_candidate_training_rejects_empty_loaders():
+    empty = DataLoader(
+        TensorDataset(torch.empty(0, 3, 16, 16), torch.empty(0, 1, 16, 16)),
+        batch_size=2,
+        shuffle=False,
+    )
+    images = torch.rand(2, 3, 16, 16)
+    masks = torch.zeros(2, 1, 16, 16)
+    masks[0, :, 4:12, 4:12] = 1.0
+    populated = DataLoader(TensorDataset(images, masks), batch_size=2)
+    config = rt.TrainingConfig(model_name="tiny", epochs=1, use_amp=False)
+
+    with pytest.raises(ValueError, match="non-empty training"):
+        rt.train_candidate(
+            _TinySegmenter(), empty, populated, config, device=torch.device("cpu")
+        )

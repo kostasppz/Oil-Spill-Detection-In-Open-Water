@@ -50,16 +50,23 @@ All published checkpoints accept three-channel inputs and currently operate at 6
 
 The training code combines three oil-spill image sources and a separate clean-water source:
 
-| Source | Modality | Role |
-|---|---|---|
-| Deep-SAR Oil Spill (SOS), Kaggle version 1 | Sentinel-1/PALSAR SAR tiles | oil segmentation |
-| `sanikakulk/oil-spill` | mixed aerial imagery | oil segmentation |
-| `youssefahmedd03/oil-spill` | UAV imagery with polygon labels | oil segmentation |
-| `puneet6060/intel-image-classification` sea class | RGB sea photographs | clean-water negatives |
+| Source | Modality | Role | Pinned inventory |
+|---|---|---|---:|
+| Deep-SAR Oil Spill (SOS), Kaggle version 1 | Sentinel-1/PALSAR SAR tiles | oil segmentation | 6,455 train / 1,615 test pairs |
+| `sanikakulk/oil-spill`, Kaggle version 1 | mixed aerial imagery | oil segmentation | 1,002 train / 110 test pairs |
+| `youssefahmedd03/oil-spill`, Kaggle version 1 | UAV imagery with polygon labels | oil segmentation | 9,374 train / 181 validation / 56 test pairs |
+| `puneet6060/intel-image-classification`, Kaggle version 2, sea class | RGB sea photographs | clean-water negatives | 2,274 train / 510 test images |
 
 The UAV polygon annotations are rasterised into binary masks. Images and masks are resized with different interpolation rules: bilinear interpolation for imagery and nearest-neighbour interpolation for labels.
 
 The loaders preserve the official train, validation and test partitions where they exist. The Deep-SAR SOS source uses the immutable public Kaggle version instead of a mutable Google Drive link; existing local copies of the historical folder layout remain compatible. Source-balanced sampling prevents the largest corpus from dominating a limited training subset. Clean-water photographs and procedural negative examples are added by `train_balanced.py` to reduce false positives on ordinary water scenes.
+
+Before constructing any loader, the built-in pipeline now checks the exact file
+count for each pinned source, requires a one-to-one image/label manifest, verifies
+image/mask dimensions, counts positive masks and parses every UAV polygon. A
+missing source, missing label, malformed coordinate, partial cache or all-empty
+oil split stops the run before the optimizer is created. Uploaded ZIP datasets
+receive a full decode-and-alignment audit under the archive size limit.
 
 Synthetic negatives are supplementary controls, not a replacement for real field data. They model broad variations in water colour, illumination, ripple structure, glint, foam and sensor noise. Final conclusions should therefore be based on independent real-world test imagery.
 
@@ -85,6 +92,7 @@ The current pipeline includes:
 - validation-only threshold calibration that balances IoU, recall and
   clean-image false alarms;
 - fixed random seeds for reproducible sampling.
+- fail-closed dataset preflight validation before optimization.
 
 The test partition is used only after checkpoint selection. It must not be used to choose an epoch, tune a threshold or select hyperparameters.
 
@@ -198,7 +206,9 @@ images/test/        masks/test/      # optional but strongly recommended
 
 Images and masks are paired by their relative filename stem. Archives are
 checked for traversal paths, symbolic links, unsupported content, excessive
-file counts and excessive expanded size before extraction.
+file counts and excessive expanded size before extraction. Every pair is then
+decoded, checked for matching dimensions and inventoried. Training is rejected
+when either the training or validation split contains no labelled oil pixels.
 
 Each run warm-starts the selected model by default, uses a bounded runtime,
 calibrates its probability threshold on validation data and produces a separate
@@ -252,9 +262,11 @@ python -m compileall -q app.py dataset.py detection.py models.py retraining.py t
 ```
 
 The regression suite checks model output shapes, higher-resolution hybrid input,
-source-balanced sampling, secure dataset archive handling, candidate training,
-threshold calibration, detailed tiled inference, ensemble consensus, known
-clean-water controls, mask consistency and every Streamlit page.
+source-balanced sampling, empty-source rejection, strict image/label pairing,
+malformed UAV annotations, secure dataset archive handling, corrupt and
+misaligned uploads, candidate training, threshold calibration, detailed tiled
+inference, ensemble consensus, known clean-water controls, mask consistency and
+every Streamlit page.
 
 ## Interpretation and limitations
 
