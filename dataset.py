@@ -36,6 +36,13 @@ AERIAL_EXPECTED_COUNTS = {"train": 1_002, "test": 110}
 UAV_EXPECTED_COUNTS = {"train": 9_374, "valid": 181, "test": 56}
 CLEAN_WATER_EXPECTED_COUNTS = {"train": 2_274, "test": 510}
 
+# Roboflow's crop augmentation can leave a polygon vertex just outside the
+# normalized image canvas. Version 1 of the pinned UAV corpus contains values
+# from about -0.33 to 1.35. Those polygons are clipped geometrically to the
+# visible image; values outside this wider envelope are treated as corruption.
+YOLO_CROP_MARGIN = 0.5
+POLYGON_AREA_EPSILON = 1e-12
+
 
 class DatasetValidationError(RuntimeError):
     """Raised when downloaded training data fails a preflight invariant."""
@@ -182,14 +189,92 @@ def _raster_manifest(
     return pairs, positive, clean, tuple(mask_flags)
 
 
+def _clip_polygon_to_unit_square(polygon):
+    """Clip a polygon to ``[0, 1] x [0, 1]`` with Sutherland-Hodgman."""
+
+    def clip_edge(points, inside, intersection):
+        if not points:
+            return []
+        output = []
+        start = points[-1]
+        start_inside = inside(start)
+        for end in points:
+            end_inside = inside(end)
+            if end_inside:
+                if not start_inside:
+                    output.append(intersection(start, end))
+                output.append(end)
+            elif start_inside:
+                output.append(intersection(start, end))
+            start = end
+            start_inside = end_inside
+        return output
+
+    def at_x(start, end, boundary):
+        scale = (boundary - start[0]) / (end[0] - start[0])
+        return boundary, start[1] + scale * (end[1] - start[1])
+
+    def at_y(start, end, boundary):
+        scale = (boundary - start[1]) / (end[1] - start[1])
+        return start[0] + scale * (end[0] - start[0]), boundary
+
+    clipped = list(polygon)
+    clipped = clip_edge(
+        clipped, lambda point: point[0] >= 0.0,
+        lambda start, end: at_x(start, end, 0.0),
+    )
+    clipped = clip_edge(
+        clipped, lambda point: point[0] <= 1.0,
+        lambda start, end: at_x(start, end, 1.0),
+    )
+    clipped = clip_edge(
+        clipped, lambda point: point[1] >= 0.0,
+        lambda start, end: at_y(start, end, 0.0),
+    )
+    clipped = clip_edge(
+        clipped, lambda point: point[1] <= 1.0,
+        lambda start, end: at_y(start, end, 1.0),
+    )
+
+    # Floating-point intersections can land a few ulps beyond a boundary.
+    bounded = []
+    for x, y in clipped:
+        point = (min(1.0, max(0.0, x)), min(1.0, max(0.0, y)))
+        if not bounded or any(
+            abs(current - previous) > POLYGON_AREA_EPSILON
+            for current, previous in zip(point, bounded[-1])
+        ):
+            bounded.append(point)
+    if len(bounded) > 1 and all(
+        abs(first - last) <= POLYGON_AREA_EPSILON
+        for first, last in zip(bounded[0], bounded[-1])
+    ):
+        bounded.pop()
+    return tuple(bounded)
+
+
+def _polygon_area(polygon):
+    if len(polygon) < 3:
+        return 0.0
+    return abs(
+        sum(
+            x1 * y2 - x2 * y1
+            for (x1, y1), (x2, y2) in zip(
+                polygon, polygon[1:] + polygon[:1]
+            )
+        )
+    ) / 2.0
+
+
 @lru_cache(maxsize=32_768)
-def _read_yolo_polygons(label_path, allowed_classes=(0,)):
-    """Parse one YOLO-segmentation label without silently dropping bad rows."""
+def _read_yolo_annotation(label_path, allowed_classes=(0,)):
+    """Parse, validate and boundary-clip one YOLO segmentation label."""
     path = Path(label_path)
     if not path.is_file():
         raise DatasetValidationError(f"UAV oil-spill: missing label file: {path}")
 
     polygons = []
+    clipped_polygons = 0
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError) as exc:
@@ -219,14 +304,40 @@ def _read_yolo_polygons(label_path, allowed_classes=(0,)):
                 f"UAV oil-spill: unsupported class {parts[0]!r} in {path.name}, "
                 f"line {line_number}; the pinned corpus defines only class 0 (oilspill)."
             )
-        if any(not math.isfinite(value) or value < 0.0 or value > 1.0
-               for value in coordinates):
+        if any(not math.isfinite(value) for value in coordinates):
             raise DatasetValidationError(
-                f"UAV oil-spill: coordinates must be finite values in [0, 1] "
+                f"UAV oil-spill: coordinates must be finite values "
                 f"in {path.name}, line {line_number}."
             )
-        polygons.append(tuple(zip(coordinates[0::2], coordinates[1::2])))
-    return tuple(polygons)
+        lower_bound = -YOLO_CROP_MARGIN
+        upper_bound = 1.0 + YOLO_CROP_MARGIN
+        if any(value < lower_bound or value > upper_bound
+               for value in coordinates):
+            raise DatasetValidationError(
+                f"UAV oil-spill: coordinates exceed the repairable crop bounds "
+                f"[{lower_bound:g}, {upper_bound:g}] in {path.name}, line "
+                f"{line_number}."
+            )
+
+        polygon = tuple(zip(coordinates[0::2], coordinates[1::2]))
+        needs_clipping = any(
+            x < 0.0 or x > 1.0 or y < 0.0 or y > 1.0
+            for x, y in polygon
+        )
+        clipped = _clip_polygon_to_unit_square(polygon)
+        if len(clipped) < 3 or _polygon_area(clipped) <= POLYGON_AREA_EPSILON:
+            raise DatasetValidationError(
+                f"UAV oil-spill: polygon has no visible area after boundary "
+                f"clipping in {path.name}, line {line_number}."
+            )
+        polygons.append(clipped)
+        clipped_polygons += int(needs_clipping)
+    return tuple(polygons), clipped_polygons
+
+
+def _read_yolo_polygons(label_path, allowed_classes=(0,)):
+    """Return validated, canvas-clipped polygons for one UAV label file."""
+    return _read_yolo_annotation(label_path, allowed_classes)[0]
 
 
 @lru_cache(maxsize=16)
@@ -243,6 +354,7 @@ def _yolo_manifest(image_dir, label_dir, source, expected_count=None):
     verify_images = _sample_indices(len(pairs))
     positive = 0
     polygons = 0
+    clipped_polygons = 0
     mask_flags = []
     for index, (image_path, label_path) in enumerate(pairs):
         if os.path.getsize(image_path) <= 0:
@@ -259,15 +371,23 @@ def _yolo_manifest(image_dir, label_dir, source, expected_count=None):
                 raise DatasetValidationError(
                     f"{source}: unreadable image {Path(image_path).name}: {exc}"
                 ) from exc
-        parsed = _read_yolo_polygons(label_path)
+        parsed, clipped_count = _read_yolo_annotation(label_path)
         mask_flags.append(bool(parsed))
         positive += int(bool(parsed))
         polygons += len(parsed)
+        clipped_polygons += clipped_count
     if positive == 0:
         raise DatasetValidationError(
             f"{source}: every YOLO label is empty; no oil polygons were found."
         )
-    return pairs, positive, len(pairs) - positive, polygons, tuple(mask_flags)
+    return (
+        pairs,
+        positive,
+        len(pairs) - positive,
+        polygons,
+        clipped_polygons,
+        tuple(mask_flags),
+    )
 
 
 @lru_cache(maxsize=16)
@@ -460,7 +580,9 @@ class UAVOilSpillDataset(Dataset):
     Labels are YOLO segmentation .txt files: each line is
     `class x1 y1 x2 y2 ...` with normalized polygon coordinates.
     The pinned corpus defines class 0 as ``oilspill``; every polygon is parsed
-    strictly and rasterized into a binary mask.
+    strictly and rasterized into a binary mask. Crop-augmented polygons that
+    cross the image canvas are geometrically clipped to the visible boundary;
+    non-finite, extreme or non-visible polygons are rejected.
     """
 
     def __init__(
@@ -475,7 +597,14 @@ class UAVOilSpillDataset(Dataset):
         self.image_dir = image_dir
         self.label_dir = label_dir
         self.target_size = target_size
-        pairs, positive, clean, polygon_count, mask_flags = _yolo_manifest(
+        (
+            pairs,
+            positive,
+            clean,
+            polygon_count,
+            clipped_polygon_count,
+            mask_flags,
+        ) = _yolo_manifest(
             os.path.abspath(image_dir),
             os.path.abspath(label_dir),
             source_name,
@@ -489,6 +618,7 @@ class UAVOilSpillDataset(Dataset):
             "positive_masks": positive,
             "clean_masks": clean,
             "polygons": polygon_count,
+            "boundary_clipped_polygons": clipped_polygon_count,
         }
 
     def __len__(self):

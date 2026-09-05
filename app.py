@@ -1560,6 +1560,18 @@ def page_retrain():
                 "Dataset preflight passed: required sources are populated, "
                 "labels are paired and positive oil masks are present."
             )
+            preflight = dataset_summary.get("preflight", {})
+            clipped_uav_polygons = sum(
+                int(details.get("boundary_clipped_polygons", 0))
+                for name, details in preflight.items()
+                if name.startswith("uav_") and isinstance(details, dict)
+            )
+            if clipped_uav_polygons:
+                status.write(
+                    f"UAV label normalization: {clipped_uav_polygons:,} "
+                    "crop-augmented polygons were geometrically clipped to "
+                    "the visible image boundary."
+                )
             status.write(f"Training batches: {len(train_loader):,}")
             status.write(f"Validation batches: {len(validation_loader):,}")
             if dataset_summary.get("warning"):
@@ -2609,7 +2621,8 @@ def page_about():
           checks identify images that need a better capture before interpretation.
         - **Dataset preflight:** pinned source counts, exact image/label pairing,
           mask dimensions, positive-mask presence and all UAV polygon values are
-          validated before an optimizer can start.
+          validated before an optimizer can start. Bounded crop overhangs are
+          clipped to the image canvas; corrupt or non-visible polygons are rejected.
         - **Post-processing:** morphological opening + closing and a minimum
           connected-component area filter remove small specks before the
           contour is drawn.

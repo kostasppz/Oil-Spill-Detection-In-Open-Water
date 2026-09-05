@@ -57,16 +57,22 @@ The training code combines three oil-spill image sources and a separate clean-wa
 | `youssefahmedd03/oil-spill`, Kaggle version 1 | UAV imagery with polygon labels | oil segmentation | 9,374 train / 181 validation / 56 test pairs |
 | `puneet6060/intel-image-classification`, Kaggle version 2, sea class | RGB sea photographs | clean-water negatives | 2,274 train / 510 test images |
 
-The UAV polygon annotations are rasterised into binary masks. Images and masks are resized with different interpolation rules: bilinear interpolation for imagery and nearest-neighbour interpolation for labels.
+The UAV polygon annotations are rasterised into binary masks. Roboflow crop
+augmentations can retain valid polygon vertices just beyond an image edge, so
+the loader geometrically clips bounded crop overhangs to the visible canvas and
+records how many polygons were clipped. Non-finite coordinates, extreme values
+and polygons with no visible area still fail validation. Images and masks are
+resized with different interpolation rules: bilinear interpolation for imagery
+and nearest-neighbour interpolation for labels.
 
 The loaders preserve the official train, validation and test partitions where they exist. The Deep-SAR SOS source uses the immutable public Kaggle version instead of a mutable Google Drive link; existing local copies of the historical folder layout remain compatible. Source-balanced sampling prevents the largest corpus from dominating a limited training subset. Clean-water photographs and procedural negative examples are added by `train_balanced.py` to reduce false positives on ordinary water scenes.
 
 Before constructing any loader, the built-in pipeline now checks the exact file
 count for each pinned source, requires a one-to-one image/label manifest, verifies
 image/mask dimensions, counts positive masks and parses every UAV polygon. A
-missing source, missing label, malformed coordinate, partial cache or all-empty
-oil split stops the run before the optimizer is created. Uploaded ZIP datasets
-receive a full decode-and-alignment audit under the archive size limit.
+missing source, missing label, irreparable coordinate, partial cache or
+all-empty oil split stops the run before the optimizer is created. Uploaded ZIP
+datasets receive a full decode-and-alignment audit under the archive size limit.
 
 Synthetic negatives are supplementary controls, not a replacement for real field data. They model broad variations in water colour, illumination, ripple structure, glint, foam and sensor noise. Final conclusions should therefore be based on independent real-world test imagery.
 

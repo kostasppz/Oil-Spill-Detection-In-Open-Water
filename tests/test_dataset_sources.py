@@ -141,7 +141,11 @@ def test_uav_dataset_rejects_missing_label_instead_of_making_clean_mask(tmp_path
     "label, message",
     [
         ("1 0.1 0.1 0.9 0.1 0.9 0.9\n", "unsupported class"),
-        ("0 0.1 0.1 1.2 0.1 0.9 0.9\n", "coordinates must"),
+        (
+            "0 0.1 0.1 1.6 0.1 0.9 0.9\n",
+            "repairable crop bounds",
+        ),
+        ("0 0.1 0.1 nan 0.1 0.9 0.9\n", "finite values"),
         ("0 0.1 0.1 0.9 0.1\n", "malformed polygon"),
     ],
 )
@@ -151,6 +155,53 @@ def test_uav_dataset_rejects_malformed_polygons(tmp_path, label, message):
     _write_uav_pair(images, labels, label=label)
 
     with pytest.raises(dataset.DatasetValidationError, match=message):
+        dataset.UAVOilSpillDataset(images, labels)
+
+
+def test_uav_dataset_clips_real_crop_augmented_annotations(tmp_path):
+    images = tmp_path / "uav_crop" / "images"
+    labels = tmp_path / "uav_crop" / "labels"
+    label = (
+        "0 0.8527769410990231 0.5408242462684805 "
+        "0.9273565860719373 0.9446164323771826 "
+        "0.0241411828121727 1.1113352392083675 "
+        "-0.05038580500843182 0.7075901134939511\n"
+        "0 0.9823362958923099 0.509468965203059 "
+        "0.5905912751617279 0.6107393966400533 "
+        "0.44027843890000895 0.029265955791167055 "
+        "0.8320018837014231 -0.0720012807855879\n"
+    )
+    _write_uav_pair(
+        images,
+        labels,
+        name="1-10-_jpg.rf.003bedd4cb4f233460c13294add8511d",
+        label=label,
+    )
+
+    source = dataset.UAVOilSpillDataset(images, labels, target_size=32)
+    polygons = dataset._read_yolo_polygons(source.pairs[0][1])
+    _, mask = source[0]
+
+    assert source.audit["boundary_clipped_polygons"] == 2
+    assert all(
+        0.0 <= coordinate <= 1.0
+        for polygon in polygons
+        for point in polygon
+        for coordinate in point
+    )
+    assert int(mask.sum()) > 0
+
+
+def test_uav_dataset_rejects_polygon_entirely_outside_canvas(tmp_path):
+    images = tmp_path / "outside" / "images"
+    labels = tmp_path / "outside" / "labels"
+    _write_uav_pair(
+        images,
+        labels,
+        label="0 -0.4 0.1 -0.3 0.1 -0.3 0.2 -0.4 0.2\n",
+    )
+
+    with pytest.raises(dataset.DatasetValidationError, match="no visible area"):
         dataset.UAVOilSpillDataset(images, labels)
 
 
