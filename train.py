@@ -13,17 +13,15 @@ import matplotlib.pyplot as plt
 
 from dataset import download_dataset, get_data_loaders, get_combined_data_loaders, get_dataset_stats
 from models import get_model, count_parameters
+from retraining import evaluate_thresholds, robust_segmentation_loss
 
 
 def _bce_dice_loss(pred, target, smooth=1.0):
-    """Combined BCE + Dice loss — much better than plain BCE for class-imbalanced
-    segmentation (most pixels are background)."""
-    bce = nn.functional.binary_cross_entropy(pred, target)
-    p = pred.flatten(1)
-    t = target.flatten(1)
-    inter = (p * t).sum(dim=1)
-    dice = 1 - (2 * inter + smooth) / (p.sum(dim=1) + t.sum(dim=1) + smooth)
-    return bce + dice.mean()
+    """Backward-compatible alias for the shared class-aware training loss."""
+    del smooth
+    return robust_segmentation_loss(
+        pred, target, clean_penalty=0.35, boundary_weight=0.10
+    )
 
 
 def train_model(
@@ -176,6 +174,13 @@ def train_model(
 
     model.load_state_dict(best_state)
     print(f"[{model_name}] Restored best epoch {best_epoch} (val IoU {best_val_iou:.4f})")
+    calibrated_metrics, _ = evaluate_thresholds(model, val_loader, device)
+    calibrated_threshold = calibrated_metrics["threshold"]
+    print(
+        f"[{model_name}] Validation-calibrated threshold "
+        f"{calibrated_threshold:.2f} (score "
+        f"{calibrated_metrics['selection_score']:.4f})"
+    )
 
     return {
         'model_name': model_name,
@@ -194,10 +199,15 @@ def train_model(
         'num_parameters': num_parameters,
         'amp': amp_enabled,
         'weight_decay': weight_decay,
+        'best_threshold': calibrated_threshold,
+        'confirmation_threshold': min(
+            0.90, max(0.65, calibrated_threshold + 0.15)
+        ),
+        'best_validation_metrics': calibrated_metrics,
     }
 
 
-def evaluate_model(model, test_loader):
+def evaluate_model(model, test_loader, threshold=0.5):
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     model = model.to(device)
     model.eval()
@@ -220,7 +230,7 @@ def evaluate_model(model, test_loader):
             masks = masks.to(device, non_blocking=True)
             outputs = model(images)
 
-            preds = (outputs > 0.5).float()
+            preds = (outputs >= float(threshold)).float()
             targets = masks
 
             total_correct += (preds == targets).sum().item()
@@ -284,6 +294,9 @@ def save_results(all_results, save_dir="results"):
             'training_time': result['training_time'],
             'num_parameters': result['num_parameters'],
             'test_metrics': result['test_metrics'],
+            'best_threshold': result.get('best_threshold', 0.5),
+            'confirmation_threshold': result.get('confirmation_threshold', 0.80),
+            'best_validation_metrics': result.get('best_validation_metrics', {}),
         }
 
     with open(os.path.join(save_dir, "results.json"), 'w') as f:
@@ -434,7 +447,9 @@ def main():
         )
 
         print(f"\nEvaluating {model_name} on test set...")
-        test_metrics, samples = evaluate_model(model, test_loader)
+        test_metrics, samples = evaluate_model(
+            model, test_loader, threshold=result['best_threshold']
+        )
         result['test_metrics'] = test_metrics
         result['samples'] = samples
         result['model'] = model

@@ -69,3 +69,18 @@ def test_confirmed_detection_always_has_a_visible_mask():
         assert decision["status"] == det.CONFIRMED_OIL
         assert decision["mask"].any()
         assert decision["info"]["coverage_pct"] > 0.0
+
+
+def test_detailed_mode_uses_whole_scene_confirmation_on_clean_water():
+    """A confident local crop cannot override a calm whole-scene assessment."""
+    model = _load_local_model("Hybrid CNN-Transformer")
+    tensor, display = _preprocess(CLEAN_IMAGES[1])
+    detailed_probability = det.predict_tiled(
+        model, display, analysis_max=192, tta_level="standard"
+    )
+    whole_scene_probability = det.predict_prob(model, tensor, tta_level="high")
+    probability_full = det.refine_probability(detailed_probability, display)
+    decision = det.decide_detection(
+        whole_scene_probability, probability_full, user_threshold=0.65
+    )
+    assert decision["status"] != det.CONFIRMED_OIL

@@ -6,3 +6,4 @@ scipy==1.18.0
 matplotlib==3.11.1
 plotly==6.9.0
 gdown==6.1.0
+kagglehub==1.0.2

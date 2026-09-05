@@ -21,12 +21,16 @@ For these reasons, performance is reported with held-out data and several comple
 The Streamlit application provides:
 
 - upload and browser-camera input for PNG, JPEG, TIFF, BMP and WebP images;
-- single-model analysis, test-time augmentation and a three-model ensemble;
+- single-model analysis, test-time augmentation, detail-preserving tiled inference
+  and a consensus-checked three-model ensemble;
 - probability heat maps, refined masks and annotated overlays;
+- capture-quality checks for blur, contrast, glare, exposure and resolution;
 - threshold control with explicit inconclusive and no-clear-signature states;
 - image metadata extraction, including EXIF time, camera and GPS fields when available;
 - session-scoped scan history with CSV export;
 - model-comparison pages based on the stored experimental results;
+- an administrator-gated Training Studio that creates validation-selected
+  candidate checkpoints without overwriting the published model;
 - direct links to relevant spill-reporting authorities;
 - clear limitations and responsible-use guidance.
 
@@ -70,14 +74,16 @@ The current pipeline includes:
 
 - synchronized flips and 90-degree rotations for images and masks;
 - mild intensity, grayscale and noise perturbations for sensor robustness;
-- binary cross-entropy plus Dice loss for pixel imbalance;
-- an additional top-k clean-water penalty in the balanced experiment;
-- AdamW optimization and cosine learning-rate decay;
+- class-aware binary cross-entropy and focal Tversky loss for pixel imbalance;
+- boundary supervision and a top-k clean-water penalty for difficult negatives;
+- AdamW optimization with cosine or one-cycle learning-rate scheduling;
 - automatic mixed precision on CUDA;
 - pinned-memory transfers and configurable DataLoader workers;
 - gradient clipping;
 - early stopping;
 - best-checkpoint restoration before test evaluation;
+- validation-only threshold calibration that balances IoU, recall and
+  clean-image false alarms;
 - fixed random seeds for reproducible sampling.
 
 The test partition is used only after checkpoint selection. It must not be used to choose an epoch, tune a threshold or select hyperparameters.
@@ -105,6 +111,7 @@ For a stronger thesis evaluation, report confidence intervals and source-specifi
 ├── dataset.py                   # Download, parsing, augmentation and loaders
 ├── detection.py                 # TTA, ensemble, refinement and decision logic
 ├── models.py                    # Model definitions
+├── retraining.py                # Safe archives, robust loss, calibration and candidates
 ├── train.py                     # Source-balanced comparison experiment
 ├── train_balanced.py            # Recommended oil/clean-water experiment
 ├── requirements.txt             # Application runtime dependencies
@@ -160,7 +167,45 @@ Create or update the Community Cloud application with these settings:
 
 No custom command or fixed port is required. Community Cloud installs `requirements.txt` automatically and reads `.streamlit/config.toml` from the repository root.
 
-The inference application does not require Kaggle credentials. Kaggle access is needed only for new training runs.
+The inference application does not require Kaggle credentials. Public Kaggle
+datasets are accessed only when the full multi-source retraining option is
+selected.
+
+### Enable the Training Studio
+
+Retraining is locked by default so visitors cannot consume all resources on a
+public Community Cloud application. In **App settings → Secrets**, create a long
+private administrator key:
+
+```toml
+TRAINING_ACCESS_KEY = "replace-this-with-a-long-private-value"
+```
+
+Open **Retrain Models** in the sidebar and enter that key. Never commit the real
+value to the repository. For local development, set the environment variable
+`SPILLSCAN_TRAINING_ACCESS_KEY` instead.
+
+The Training Studio can use the complete balanced SAR, aerial, UAV and
+clean-water corpus, the smaller Deep-SAR corpus, or a researcher-supplied ZIP.
+An uploaded archive must use this structure:
+
+```text
+images/train/       masks/train/
+images/val/         masks/val/
+images/test/        masks/test/      # optional but strongly recommended
+```
+
+Images and masks are paired by their relative filename stem. Archives are
+checked for traversal paths, symbolic links, unsupported content, excessive
+file counts and excessive expanded size before extraction.
+
+Each run warm-starts the selected model by default, uses a bounded runtime,
+calibrates its probability threshold on validation data and produces a separate
+checkpoint plus a JSON run report. A candidate may be activated for the current
+browser session or downloaded for independent evaluation. Community Cloud
+storage is ephemeral, so download both files before the app restarts. Permanent
+publication still requires an independently reviewed checkpoint committed to
+the repository.
 
 ## Reproduce training
 
@@ -192,22 +237,31 @@ Train a single architecture:
 python train.py --models "Hybrid CNN-Transformer" --epochs 20
 ```
 
-Balanced training writes candidate checkpoints under `saved_models/candidates/`; it does not overwrite the published application weights automatically. This separation prevents an incomplete or unvalidated experiment from changing the deployed application.
+Balanced training writes candidate checkpoints under `saved_models/candidates/`;
+it does not overwrite the published application weights automatically. This
+separation prevents an incomplete or unvalidated experiment from changing the
+deployed application. The command-line and in-app workflows share the same
+recall-aware loss and validation-threshold calibration utilities.
 
 ## Tests
 
 ```bash
 pytest -q
-python -m compileall -q app.py dataset.py detection.py models.py train.py train_balanced.py
+python -m compileall -q app.py dataset.py detection.py models.py retraining.py train.py train_balanced.py
 ```
 
-The regression suite checks model output shapes, higher-resolution hybrid input, source-balanced sampling, known clean-water controls, mask consistency and Streamlit startup.
+The regression suite checks model output shapes, higher-resolution hybrid input,
+source-balanced sampling, secure dataset archive handling, candidate training,
+threshold calibration, detailed tiled inference, ensemble consensus, known
+clean-water controls, mask consistency and every Streamlit page.
 
 ## Interpretation and limitations
 
 - The system has not been validated for global operational coverage.
 - Performance can decrease under geographic, seasonal, atmospheric or sensor shift.
-- The 64 × 64 published inference resolution can miss narrow slicks and weak boundaries.
+- Whole-scene confirmation still uses the model's published 64 × 64 operating
+  resolution. Detailed mode adds overlapping 64 × 64 tiles for localisation,
+  but does not let a locally overconfident crop confirm a spill by itself.
 - SAR dark formations and several RGB phenomena can mimic oil.
 - A calibrated operational threshold requires a representative, independent validation set.
 - Model agreement is useful evidence but does not make correlated errors independent.
@@ -221,6 +275,6 @@ The appropriate next research step is a geographically stratified external evalu
 @software{spillscan_2026,
   title  = {SpillScan: Multi-model oil-spill segmentation from SAR, aerial and UAV imagery},
   year   = {2026},
-  note   = {Research software, version 2.0.0}
+  note   = {Research software, version 2.1.0}
 }
 ```

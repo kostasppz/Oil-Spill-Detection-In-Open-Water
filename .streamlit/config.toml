@@ -7,8 +7,8 @@ toolbarMode = "minimal"
 
 [server]
 headless = true
-maxUploadSize = 20
-maxMessageSize = 50
+maxUploadSize = 200
+maxMessageSize = 250
 
 [theme]
 base = "dark"

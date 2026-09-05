@@ -1,15 +1,18 @@
-"""Detection engine for SpillScan AI.
+"""Detection engine for SpillScan.
 
 Inference-time quality upgrades that work with the existing 64x64-trained
 weights — no retraining required:
 
 * Dihedral (8-way) test-time augmentation for steadier, more accurate masks.
+* Batched overlapping-tile inference blended with a whole-scene view for
+  detail-preserving localisation without changing the checkpoint architecture.
 * Multi-model ensemble with a per-pixel agreement map (honest uncertainty).
 * Guided-filter mask refinement: the coarse 64x64 probability map is
   bicubic-upsampled to display resolution and then *edge-snapped* to the real
   image boundaries, so the highlighted region traces the actual spill instead
   of a blocky low-res square.
 * Connected-component analytics for a professional incident summary.
+* Capture-quality checks for blur, exposure, glare, contrast and resolution.
 
 Everything here is pure NumPy / SciPy / PyTorch / Pillow — no OpenCV or
 scikit-image, to keep the deployment image small and cold-starts fast.
@@ -58,6 +61,14 @@ def _d4_transforms():
 _D4 = _d4_transforms()
 
 
+def _tta_passes(tta_level):
+    if tta_level == "off":
+        return _D4[:1]
+    if tta_level == "standard":
+        return [_D4[index] for index in (0, 1, 2, 3)]
+    return _D4
+
+
 def predict_prob(model, image_tensor, tta_level: str = "high"):
     """Run one model and return a 2-D probability map (H x W, float in [0, 1]).
 
@@ -65,20 +76,163 @@ def predict_prob(model, image_tensor, tta_level: str = "high"):
     """
     model.eval()
     with torch.no_grad():
-        if tta_level == "off":
-            return _squeeze2d(model(image_tensor))
-
-        if tta_level == "standard":
-            passes = _D4[:1] + [t for i, t in enumerate(_D4) if i in (1, 2, 3)]
-        else:  # "high"
-            passes = _D4
-
         acc = None
-        for fwd, inv in passes:
+        for fwd, inv in _tta_passes(tta_level):
             out = inv(model(fwd(image_tensor)))
             acc = out if acc is None else acc + out
-        acc = acc / len(passes)
+        acc = acc / len(_tta_passes(tta_level))
     return _squeeze2d(acc)
+
+
+def _predict_batch(model, image_batch, tta_level="standard"):
+    """Vectorized TTA for a batch of equally sized image tiles."""
+    model.eval()
+    passes = _tta_passes(tta_level)
+    with torch.inference_mode():
+        total = None
+        for forward, inverse in passes:
+            output = inverse(model(forward(image_batch)))
+            total = output if total is None else total + output
+    return (total / len(passes)).squeeze(1).detach().cpu().numpy().astype(np.float32)
+
+
+def _tile_positions(length, tile, stride):
+    if length <= tile:
+        return [0]
+    positions = list(range(0, length - tile + 1, stride))
+    if positions[-1] != length - tile:
+        positions.append(length - tile)
+    return positions
+
+
+def predict_tiled(
+    model,
+    image_rgb,
+    analysis_max=192,
+    tile_size=INPUT_SIZE,
+    overlap=0.25,
+    tta_level="standard",
+    batch_size=16,
+    global_weight=0.30,
+):
+    """Detail-preserving inference with overlapping, batched model-native tiles.
+
+    The published checkpoints were trained on 64 x 64 inputs. Instead of
+    stretching a complete high-resolution scene into that small square, this
+    function analyses overlapping 64 x 64 regions and blends them with a global
+    view. The result retains small local signatures while still considering the
+    overall scene. Tiling is bounded to keep Community Cloud inference practical.
+    """
+    array = np.asarray(image_rgb, dtype=np.uint8)
+    if array.ndim != 3 or array.shape[2] < 3:
+        raise ValueError("image_rgb must be an H x W x 3 array")
+    array = array[..., :3]
+    original_h, original_w = array.shape[:2]
+    scale = min(1.0, float(analysis_max) / max(original_h, original_w))
+    analysis_h = max(1, int(round(original_h * scale)))
+    analysis_w = max(1, int(round(original_w * scale)))
+    if (analysis_h, analysis_w) != (original_h, original_w):
+        array = np.asarray(
+            Image.fromarray(array).resize(
+                (analysis_w, analysis_h), Image.Resampling.BILINEAR
+            )
+        )
+
+    pad_h = max(0, tile_size - analysis_h)
+    pad_w = max(0, tile_size - analysis_w)
+    padded = np.pad(array, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+    padded_h, padded_w = padded.shape[:2]
+    stride = max(1, int(round(tile_size * (1.0 - float(overlap)))))
+    ys = _tile_positions(padded_h, tile_size, stride)
+    xs = _tile_positions(padded_w, tile_size, stride)
+    coordinates = [(y, x) for y in ys for x in xs]
+
+    window_1d = np.hanning(tile_size).astype(np.float32)
+    window = np.maximum(np.outer(window_1d, window_1d), 0.05)
+    accumulated = np.zeros((padded_h, padded_w), dtype=np.float32)
+    weights = np.zeros_like(accumulated)
+
+    device = next(model.parameters()).device
+    for start in range(0, len(coordinates), max(1, int(batch_size))):
+        group = coordinates[start:start + max(1, int(batch_size))]
+        tiles = np.stack(
+            [padded[y:y + tile_size, x:x + tile_size] for y, x in group]
+        ).astype(np.float32) / 255.0
+        tensor = torch.from_numpy(tiles).permute(0, 3, 1, 2).to(device)
+        probabilities = _predict_batch(model, tensor, tta_level=tta_level)
+        for (y, x), probability in zip(group, probabilities):
+            accumulated[y:y + tile_size, x:x + tile_size] += probability * window
+            weights[y:y + tile_size, x:x + tile_size] += window
+    local_probability = accumulated / np.maximum(weights, 1e-6)
+
+    global_image = Image.fromarray(array).resize(
+        (tile_size, tile_size), Image.Resampling.BILINEAR
+    )
+    global_array = np.asarray(global_image, dtype=np.float32) / 255.0
+    global_tensor = (
+        torch.from_numpy(global_array).permute(2, 0, 1).unsqueeze(0).to(device)
+    )
+    global_probability = predict_prob(model, global_tensor, tta_level=tta_level)
+    global_probability = np.asarray(
+        Image.fromarray(global_probability, mode="F").resize(
+            (padded_w, padded_h), Image.Resampling.BICUBIC
+        ),
+        dtype=np.float32,
+    )
+    fused = (
+        (1.0 - float(global_weight)) * local_probability
+        + float(global_weight) * global_probability
+    )
+    return np.clip(fused[:analysis_h, :analysis_w], 0.0, 1.0)
+
+
+def assess_image_quality(image_rgb):
+    """Return an interpretable capture-quality score and corrective guidance."""
+    array = np.asarray(image_rgb, dtype=np.float32)
+    if array.ndim != 3 or array.shape[2] < 3:
+        raise ValueError("image_rgb must be an H x W x 3 array")
+    gray = (
+        0.2126 * array[..., 0] + 0.7152 * array[..., 1] + 0.0722 * array[..., 2]
+    ) / 255.0
+    contrast = float(np.percentile(gray, 95) - np.percentile(gray, 5))
+    sharpness = float(np.var(ndimage.laplace(gray)))
+    clipped_high = float((gray >= 0.98).mean())
+    clipped_low = float((gray <= 0.02).mean())
+
+    contrast_score = np.clip(contrast / 0.35, 0.0, 1.0)
+    sharpness_score = np.clip(sharpness / 0.010, 0.0, 1.0)
+    exposure_score = np.clip(1.0 - 3.0 * (clipped_high + clipped_low), 0.0, 1.0)
+    resolution_score = np.clip(min(array.shape[:2]) / 256.0, 0.0, 1.0)
+    score = float(
+        100.0 * (
+            0.30 * contrast_score
+            + 0.30 * sharpness_score
+            + 0.25 * exposure_score
+            + 0.15 * resolution_score
+        )
+    )
+
+    warnings = []
+    if contrast < 0.12:
+        warnings.append("Low contrast may hide thin slick boundaries.")
+    if sharpness < 0.0015:
+        warnings.append("The image appears soft or blurred; use a steadier capture.")
+    if clipped_high > 0.08:
+        warnings.append("Strong glare or overexposure may resemble oil sheen.")
+    if clipped_low > 0.12:
+        warnings.append("Large underexposed regions may hide dark-water detail.")
+    if min(array.shape[:2]) < 128:
+        warnings.append("Low spatial resolution can hide small or narrow spills.")
+    grade = "Good" if score >= 70 else ("Usable" if score >= 45 else "Limited")
+    return {
+        "score": score,
+        "grade": grade,
+        "contrast": contrast,
+        "sharpness": sharpness,
+        "clipped_high": clipped_high,
+        "clipped_low": clipped_low,
+        "warnings": warnings,
+    }
 
 
 def predict_ensemble(models, image_tensor, tta_level: str = "high"):
@@ -327,7 +481,14 @@ def _upscale_mask(mask_small, shape):
     return mask_small[np.ix_(ys, xs)]
 
 
-def decide_detection(prob_small, prob_full, user_threshold, agreement=None):
+def decide_detection(
+    prob_small,
+    prob_full,
+    user_threshold,
+    agreement=None,
+    confirmation_threshold=None,
+    minimum_ensemble_agreement=0.55,
+):
     """Three-state oil decision that abstains instead of crying wolf.
 
     prob_small : the model-native HxW probability map (e.g. 64x64). Confidence
@@ -350,18 +511,31 @@ def decide_detection(prob_small, prob_full, user_threshold, agreement=None):
     prob_small = np.asarray(prob_small, dtype=np.float32)
     prob_full = np.asarray(prob_full, dtype=np.float32)
 
+    hiconf_cutoff = float(
+        HICONF_CUTOFF if confirmation_threshold is None else confirmation_threshold
+    )
+    hiconf_cutoff = min(0.95, max(CANDIDATE_FLOOR, hiconf_cutoff))
     candidate_threshold = max(float(user_threshold), CANDIDATE_FLOOR)
     candidate_mask = clean_mask(prob_full > candidate_threshold)
     candidate_cov = float(candidate_mask.mean())
 
     # Decisive, model-native high-confidence signal (NOT display-refined).
-    hiconf_mask = clean_mask(prob_small >= HICONF_CUTOFF)
+    hiconf_mask = clean_mask(prob_small >= hiconf_cutoff)
     hiconf_cov = float(hiconf_mask.mean())
     hiconf_largest = _largest_component_frac(hiconf_mask)
     max_prob = float(prob_small.max())
 
     confirmed = (hiconf_cov >= MIN_CONFIRMED_COVERAGE
                  or hiconf_largest >= MIN_CONFIRMED_COMPONENT)
+    ensemble_agreement = None
+    if agreement is not None and confirmed:
+        agreement = np.asarray(agreement, dtype=np.float32)
+        confirmation_region = prob_full >= hiconf_cutoff
+        if confirmation_region.any():
+            ensemble_agreement = float(agreement[confirmation_region].mean())
+        else:
+            ensemble_agreement = float(agreement.mean())
+        confirmed = ensemble_agreement >= float(minimum_ensemble_agreement)
 
     if confirmed:
         status = CONFIRMED_OIL
@@ -371,13 +545,20 @@ def decide_detection(prob_small, prob_full, user_threshold, agreement=None):
         # return an empty mask. Cap the display threshold at HICONF_CUTOFF, and
         # if display-time smoothing still drops the peak below it, fall back to
         # the native high-confidence region upscaled to display resolution.
-        confirmed_threshold = min(candidate_threshold, HICONF_CUTOFF)
+        confirmed_threshold = min(candidate_threshold, hiconf_cutoff)
         mask = clean_mask(prob_full > confirmed_threshold)
         if not mask.any():
             mask = _upscale_mask(hiconf_mask, prob_full.shape)
         reason = (f"Decisive high-confidence oil signature "
-                  f"(\u2265{HICONF_CUTOFF:.0%} probability over "
+                  f"(\u2265{hiconf_cutoff:.0%} probability over "
                   f"{hiconf_cov * 100:.1f}% of the frame).")
+    elif ensemble_agreement is not None:
+        status = INCONCLUSIVE
+        mask = candidate_mask
+        reason = (
+            "The models did not agree strongly enough to confirm the signal "
+            f"(agreement {ensemble_agreement:.0%}). Treat it as unverified."
+        )
     elif candidate_cov >= INCONCLUSIVE_MIN_CANDIDATE or max_prob >= INCONCLUSIVE_MAX_PROB:
         status = INCONCLUSIVE
         mask = candidate_mask
@@ -402,6 +583,8 @@ def decide_detection(prob_small, prob_full, user_threshold, agreement=None):
         "hiconf_largest": hiconf_largest,
         "candidate_cov": candidate_cov,
         "max_prob": max_prob,
+        "confirmation_threshold": hiconf_cutoff,
+        "ensemble_agreement": ensemble_agreement,
     }
 
 

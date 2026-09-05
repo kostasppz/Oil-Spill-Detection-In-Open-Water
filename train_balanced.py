@@ -33,10 +33,11 @@ import argparse
 import numpy as np
 import torch
 from PIL import Image, ImageOps
+from torch.utils.data import ConcatDataset, DataLoader
 
 from dataset import get_balanced_data_loaders
 from models import get_model, count_parameters
-from train import _bce_dice_loss
+from retraining import evaluate_thresholds, robust_segmentation_loss
 
 MODELS = ["CNN", "DeepLabV3+", "Hybrid CNN-Transformer"]
 CAND_DIR = "saved_models/candidates"
@@ -62,36 +63,29 @@ def model_filename(name):
 
 
 def balanced_loss(pred, mask, lambda_clean, topk_frac):
-    """BCE+Dice plus a clean-water peak penalty.
+    """Recall-aware segmentation loss plus a clean-water peak penalty.
 
-    For all-zero-mask (clean) samples, penalize the squared top-k probabilities.
-    Plain BCE averages over every pixel, so a few localized high-confidence
-    pixels barely move it; the top-k term focuses pressure exactly on the peaks
-    that produce native max-prob >= 0.80 false positives, without globally
-    suppressing oil masks.
+    ``topk_frac`` remains in the signature for backward-compatible experiment
+    commands. The shared loss uses class-aware BCE, focal Tversky, boundary
+    supervision and a stable 3% hard-negative focus internally.
     """
-    base = _bce_dice_loss(pred, mask)
-    if lambda_clean <= 0:
-        return base
-    flat_mask = mask.view(mask.size(0), -1)
-    is_clean = flat_mask.sum(dim=1) == 0
-    if not bool(is_clean.any()):
-        return base
-    cp = pred[is_clean].reshape(int(is_clean.sum().item()), -1)
-    k = max(1, int(topk_frac * cp.size(1)))
-    topk = cp.topk(k, dim=1).values
-    pen = (topk ** 2).mean()
-    return base + lambda_clean * pen
+    del topk_frac
+    return robust_segmentation_loss(
+        pred,
+        mask,
+        clean_penalty=lambda_clean,
+        boundary_weight=0.10,
+    )
 
 
 @torch.no_grad()
-def oil_metrics(model, loader, device):
+def oil_metrics(model, loader, device, threshold=0.5):
     model.eval()
     inter = union = tp = fp = fn = 0.0
     for img, mask in loader:
         img = img.to(device, non_blocking=True)
         mask = mask.to(device, non_blocking=True)
-        pred = (model(img) > 0.5).float()
+        pred = (model(img) >= float(threshold)).float()
         inter += (pred * mask).sum().item()
         union += ((pred + mask) > 0).float().sum().item()
         tp += (pred * mask).sum().item()
@@ -247,7 +241,20 @@ def train_one(name, loaders, args, device, logf):
     model.load_state_dict(
         torch.load(epoch_path(best_epoch), map_location=device, weights_only=True)
     )
-    t_iou, t_recall, t_dice = oil_metrics(model, loaders["oil_test"], device)
+    validation_loader = DataLoader(
+        ConcatDataset(
+            [loaders["oil_val"].dataset, loaders["clean_val"].dataset]
+        ),
+        batch_size=args.batch_size,
+        shuffle=False,
+        num_workers=0,
+        pin_memory=device.type == "cuda",
+    )
+    calibrated, _ = evaluate_thresholds(model, validation_loader, device)
+    calibrated_threshold = calibrated["threshold"]
+    t_iou, t_recall, t_dice = oil_metrics(
+        model, loaders["oil_test"], device, threshold=calibrated_threshold
+    )
 
     summary = {
         "model": name, "best_epoch": best_epoch, "selection": reason,
@@ -258,6 +265,11 @@ def train_one(name, loaders, args, device, logf):
         "lambda_clean": args.lambda_clean, "topk_frac": args.topk_frac,
         "target_size": args.target_size, "batch_size": args.batch_size,
         "amp": amp_enabled, "epochs_completed": len(history),
+        "best_threshold": calibrated_threshold,
+        "confirmation_threshold": min(
+            0.90, max(0.65, calibrated_threshold + 0.15)
+        ),
+        "calibrated_validation": calibrated,
         "history": history,
     }
     os.makedirs("results", exist_ok=True)

@@ -7,16 +7,19 @@ import os
 import io
 import time
 import hashlib
+import hmac
 import tempfile
 import logging
+from pathlib import Path
 from datetime import datetime
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 from models import get_model, count_parameters
 import detection as det
+import retraining as rt
 
-APP_VERSION = "2.0.0"
+APP_VERSION = "2.1.0"
 MAX_UPLOAD_MB = 20
 MAX_INPUT_DIM = 4096
 # Longest side (px) the annotated overlay is rendered at. The coarse model
@@ -329,8 +332,10 @@ def _resolve_model_path(model_name):
 
 
 @st.cache_resource
-def load_model(model_name):
-    model_path = _resolve_model_path(model_name)
+def load_model(model_name, candidate_path=None, candidate_sha=None):
+    """Load a published or session-candidate model without mutating the cache."""
+    del candidate_sha  # included in the cache key so changed files reload safely
+    model_path = candidate_path or _resolve_model_path(model_name)
     if model_path is None:
         return None
     try:
@@ -341,6 +346,29 @@ def load_model(model_name):
     except Exception:
         LOGGER.exception("Unable to load model %s", model_name)
         return None
+
+
+def _active_candidate(model_name):
+    candidate = st.session_state.get("_active_candidates", {}).get(model_name)
+    if not candidate:
+        return None
+    if not os.path.exists(candidate.get("path", "")):
+        st.session_state.get("_active_candidates", {}).pop(model_name, None)
+        return None
+    return candidate
+
+
+def get_runtime_model(model_name):
+    """Return the active session candidate, otherwise the published model."""
+    candidate = _active_candidate(model_name)
+    if candidate:
+        return load_model(model_name, candidate["path"], candidate["sha256"])
+    return load_model(model_name)
+
+
+def _runtime_signature(model_name):
+    candidate = _active_candidate(model_name)
+    return candidate["sha256"][:12] if candidate else "published"
 
 
 def load_results():
@@ -492,8 +520,9 @@ def get_best_model_name(results):
 
 
 NAV_PAGES = [
-    "Detect Oil Spill", "Scan History", "Project Overview", "Model Architectures",
-    "Training Results", "Model Comparison", "About & Limitations",
+    "Detect Oil Spill", "Retrain Models", "Scan History", "Project Overview",
+    "Model Architectures", "Training Results", "Model Comparison",
+    "About & Limitations",
 ]
 
 
@@ -749,6 +778,10 @@ def render_sidebar():
                 st.markdown("**Active model**")
                 st.markdown(f"`{best}`")
                 st.caption(f"Test IoU: {iou:.3f}")
+        active_candidates = st.session_state.get("_active_candidates", {})
+        if active_candidates:
+            names = ", ".join(active_candidates)
+            st.success(f"Session candidate active: {names}")
         st.divider()
         st.caption("Evaluated on SAR, aerial and UAV imagery")
         st.caption(f"v{APP_VERSION} · SpillScan")
@@ -854,9 +887,15 @@ def page_overview():
         st.markdown("**3 · Risk report**\n\nGet an instant severity rating, oil-coverage percentage, and a downloadable overlay image.")
 
     st.markdown(" ")
-    if st.button("🛰️  Open Live Detector", type="primary", use_container_width=False):
-        st.session_state["_goto"] = "Detect Oil Spill"
-        st.rerun()
+    action1, action2 = st.columns([1, 1])
+    with action1:
+        if st.button("🛰️  Open Live Detector", type="primary", use_container_width=True):
+            st.session_state["_goto"] = "Detect Oil Spill"
+            st.rerun()
+    with action2:
+        if st.button("⚙️  Open Training Studio", use_container_width=True):
+            st.session_state["_goto"] = "Retrain Models"
+            st.rerun()
 
 
 def page_architectures():
@@ -906,8 +945,8 @@ def page_architectures():
             st.markdown("""
             **Architecture Overview:**
 
-            DeepLabV3+ is a state-of-the-art segmentation architecture that uses atrous (dilated)
-            convolutions to capture multi-scale context without losing resolution.
+            DeepLabV3+ is a multi-scale segmentation architecture that uses atrous (dilated)
+            convolutions to capture context without losing as much spatial resolution.
 
             **Backbone (ResNet-style):**
             - Initial: 7x7 Conv, stride 2 -> MaxPool
@@ -1000,6 +1039,11 @@ def page_training_results():
             st.metric("Parameters", f"{data['num_parameters']:,}")
         with col4:
             st.metric("Train Time", f"{data['training_time']:.1f}s")
+        if data.get("best_threshold") is not None:
+            st.caption(
+                f"Validation-calibrated probability threshold: "
+                f"{float(data['best_threshold']):.2f}"
+            )
 
         col1, col2 = st.columns(2)
         with col1:
@@ -1164,6 +1208,451 @@ def page_comparison():
     """)
 
 
+def _training_access_key():
+    """Read the optional admin key without exposing secret lookup failures."""
+    value = os.environ.get("SPILLSCAN_TRAINING_ACCESS_KEY", "")
+    if value:
+        return value
+    try:
+        return str(st.secrets.get("TRAINING_ACCESS_KEY", ""))
+    except Exception:
+        return ""
+
+
+def _unlock_training():
+    configured = _training_access_key()
+    if not configured:
+        st.info(
+            "Retraining is installed but locked on this deployment. Add an admin "
+            "key in Streamlit Community Cloud → App settings → Secrets."
+        )
+        st.code('TRAINING_ACCESS_KEY = "choose-a-long-private-key"', language="toml")
+        st.caption(
+            "The lock prevents visitors to a public app from consuming all CPU, "
+            "memory and storage. Locally, set SPILLSCAN_TRAINING_ACCESS_KEY."
+        )
+        return False
+    if st.session_state.get("_training_unlocked"):
+        key_col, lock_col = st.columns([4, 1])
+        with key_col:
+            st.success("Training controls unlocked for this browser session.")
+        with lock_col:
+            if st.button("Lock", use_container_width=True, key="lock_training"):
+                st.session_state["_training_unlocked"] = False
+                st.rerun()
+        return True
+    entered = st.text_input(
+        "Training administrator key",
+        type="password",
+        placeholder="Enter the private key",
+    )
+    if st.button("Unlock training", type="primary"):
+        if hmac.compare_digest(entered, configured):
+            st.session_state["_training_unlocked"] = True
+            st.rerun()
+        else:
+            st.error("The administrator key is not correct.")
+    return False
+
+
+def _candidate_directory():
+    path = st.session_state.get("_candidate_directory")
+    if path and os.path.isdir(path):
+        return path
+    path = tempfile.mkdtemp(prefix="spillscan_candidates_")
+    st.session_state["_candidate_directory"] = path
+    return path
+
+
+def _display_candidate(candidate):
+    name = candidate["model_name"]
+    metrics = candidate.get("best_metrics", {})
+    active = _active_candidate(name)
+    with st.container(border=True):
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.metric("Validation IoU", f"{metrics.get('iou', 0):.3f}")
+        with c2:
+            st.metric("Validation recall", f"{metrics.get('recall', 0):.3f}")
+        with c3:
+            st.metric("Validation precision", f"{metrics.get('precision', 0):.3f}")
+        with c4:
+            st.metric("Calibrated threshold", f"{candidate['best_threshold']:.2f}")
+        st.caption(
+            f"{name} · best epoch {candidate['best_epoch']} · "
+            f"{candidate['duration_seconds'] / 60:.1f} min · "
+            f"checkpoint `{candidate['sha256'][:12]}`"
+        )
+        if metrics.get("clean_image_fpr") is not None:
+            st.caption(
+                "Validation clean-image false-positive rate: "
+                f"{metrics['clean_image_fpr'] * 100:.1f}%"
+            )
+        if candidate.get("test_metrics"):
+            test = candidate["test_metrics"]
+            st.caption(
+                f"Independent test IoU {test.get('iou', 0):.3f} · "
+                f"recall {test.get('recall', 0):.3f} · "
+                f"precision {test.get('precision', 0):.3f}"
+            )
+
+        d1, d2 = st.columns(2)
+        with d1:
+            st.download_button(
+                "Download candidate checkpoint",
+                data=Path(candidate["path"]).read_bytes(),
+                file_name=Path(candidate["path"]).name,
+                mime="application/octet-stream",
+                use_container_width=True,
+            )
+        with d2:
+            st.download_button(
+                "Download run report",
+                data=candidate["report_json"],
+                file_name=(
+                    "spillscan_"
+                    + name.replace("+", "plus").replace(" ", "_").lower()
+                    + "_run.json"
+                ),
+                mime="application/json",
+                use_container_width=True,
+            )
+
+        a1, a2 = st.columns(2)
+        with a1:
+            if st.button(
+                "Active for this session" if active else "Activate candidate for detection",
+                disabled=bool(active),
+                type="primary",
+                use_container_width=True,
+                key=f"activate_{candidate['sha256']}",
+            ):
+                st.session_state.setdefault("_active_candidates", {})[name] = candidate
+                st.session_state.pop("_pred_cache", None)
+                st.session_state.pop("_pred_cache_cmp", None)
+                st.rerun()
+        with a2:
+            if st.button(
+                "Restore published checkpoint",
+                disabled=not bool(active),
+                use_container_width=True,
+                key=f"restore_{candidate['sha256']}",
+            ):
+                st.session_state.get("_active_candidates", {}).pop(name, None)
+                st.session_state.pop("_pred_cache", None)
+                st.session_state.pop("_pred_cache_cmp", None)
+                st.rerun()
+
+
+def page_retrain():
+    st.markdown(
+        """
+        <div class="hero">
+            <span class="pill">CONTROLLED RETRAINING</span>
+            <h1>Model Training Studio</h1>
+            <p>Fine-tune a candidate checkpoint, calibrate its operating
+            threshold on validation data, inspect the evidence, and activate it
+            for this browser session without overwriting the published model.</p>
+        </div>
+        <div class="method-note">
+            <span style="font-size:1.2rem;">✓</span>
+            <div><b>Validation gate.</b> Candidate selection balances oil-region
+            overlap, recall and clean-water false alarms. Test data is evaluated
+            only after the checkpoint and threshold have been selected.</div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    device_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
+    d1, d2, d3 = st.columns(3)
+    with d1:
+        st.metric("Compute device", device_name)
+    with d2:
+        st.metric("Acceleration", "CUDA + AMP" if torch.cuda.is_available() else "CPU mode")
+    with d3:
+        st.metric("Published models", len([n for n in MODEL_NAMES if is_model_available(n)]))
+
+    candidates = st.session_state.get("_training_candidates", {})
+    if candidates:
+        st.subheader("Latest candidate checkpoints")
+        for candidate in candidates.values():
+            if os.path.exists(candidate.get("path", "")):
+                _display_candidate(candidate)
+
+    st.subheader("Start a new run")
+    if not _unlock_training():
+        return
+
+    with st.container(border=True):
+        left, right = st.columns(2)
+        with left:
+            model_name = st.selectbox("Architecture", MODEL_NAMES)
+            dataset_mode = st.selectbox(
+                "Dataset",
+                [
+                    "Full balanced research corpus",
+                    "Deep-SAR repository corpus",
+                    "Upload labelled ZIP",
+                ],
+                help=(
+                    "The full corpus combines SAR, aerial, UAV and clean-water "
+                    "controls. Public Kaggle datasets are downloaded on first use."
+                ),
+            )
+            profile = st.radio(
+                "Training profile",
+                ["Community Cloud trial", "Thesis / GPU run"],
+                horizontal=True,
+            )
+            warm_start = st.toggle(
+                "Warm-start from the active checkpoint",
+                value=True,
+                help="Fine-tuning converges faster than starting from random weights.",
+            )
+        with right:
+            if profile == "Community Cloud trial":
+                epochs = st.slider("Epochs", 2, 5, 3)
+                max_train = st.slider("Maximum training images", 128, 1024, 512, 128)
+                target_size = 64
+                batch_size = 8
+                max_minutes = 10
+                st.caption("64×64 · batch 8 · 10-minute safety limit")
+            else:
+                epochs = st.slider("Epochs", 5, 50, 20, 5)
+                max_train = st.slider("Maximum training images", 500, 10000, 6000, 500)
+                target_size = st.select_slider(
+                    "Training tile size", options=[64, 96, 128], value=96
+                )
+                batch_size = st.select_slider(
+                    "Batch size", options=[2, 4, 8, 16, 32],
+                    value=16 if torch.cuda.is_available() else 4,
+                )
+                max_minutes = st.slider("Maximum runtime (minutes)", 15, 180, 60, 15)
+            learning_rate = st.select_slider(
+                "Maximum learning rate",
+                options=[1e-5, 5e-5, 1e-4, 2e-4, 5e-4, 1e-3],
+                value=5e-4,
+                format_func=lambda value: f"{value:.0e}",
+            )
+
+    uploaded_dataset = None
+    if dataset_mode == "Upload labelled ZIP":
+        uploaded_dataset = st.file_uploader(
+            "Labelled dataset ZIP",
+            type=["zip"],
+            help=(
+                "Required folders: images/train, masks/train, images/val and "
+                "masks/val. An images/test + masks/test split is optional."
+            ),
+            key="training_dataset_zip",
+        )
+        st.caption(
+            "Image and mask filenames must share the same relative name. Binary "
+            "masks use zero for background and any non-zero value for oil."
+        )
+
+    start_training = st.button(
+        "Start validated retraining",
+        type="primary",
+        use_container_width=True,
+        disabled=(dataset_mode == "Upload labelled ZIP" and uploaded_dataset is None),
+    )
+    if not start_training:
+        st.caption(
+            "A candidate is never published automatically. Download and archive the "
+            "checkpoint and run report before replacing a production model."
+        )
+        return
+
+    progress = st.progress(0, text="Preparing datasets…")
+    live_metrics = st.empty()
+    chart = st.empty()
+    try:
+        dataset_summary = {"mode": dataset_mode}
+        test_loader = None
+        with st.status("Preparing validated dataset partitions…", expanded=True) as status:
+            if dataset_mode == "Full balanced research corpus":
+                from dataset import get_balanced_data_loaders
+                from torch.utils.data import ConcatDataset, DataLoader
+
+                balanced = get_balanced_data_loaders(
+                    batch_size=batch_size,
+                    target_size=target_size,
+                    max_train=max_train,
+                    neg_frac=0.50,
+                    synth_frac=0.25,
+                    num_workers=0,
+                )
+                validation_dataset = ConcatDataset(
+                    [balanced["oil_val"].dataset, balanced["clean_val"].dataset]
+                )
+                validation_loader = DataLoader(
+                    validation_dataset,
+                    batch_size=batch_size,
+                    shuffle=False,
+                    num_workers=0,
+                    pin_memory=torch.cuda.is_available(),
+                )
+                train_loader = balanced["train"]
+                test_loader = balanced["oil_test"]
+                dataset_summary.update(balanced["info"])
+            elif dataset_mode == "Deep-SAR repository corpus":
+                from dataset import get_data_loaders
+
+                train_loader, validation_loader, test_loader, split = get_data_loaders(
+                    batch_size=batch_size,
+                    target_size=target_size,
+                    max_train=max_train,
+                    max_val=min(500, max(50, max_train // 5)),
+                )
+                dataset_summary.update(split)
+                dataset_summary["warning"] = (
+                    "This corpus has few clean-water controls; use the full balanced "
+                    "corpus for a production candidate."
+                )
+            else:
+                payload = uploaded_dataset.getvalue()
+                digest = hashlib.sha256(payload).hexdigest()
+                upload_roots = st.session_state.setdefault(
+                    "_uploaded_dataset_roots", {}
+                )
+                extract_root = upload_roots.get(digest)
+                if not extract_root or not os.path.isdir(extract_root):
+                    extract_root = tempfile.mkdtemp(
+                        prefix=f"spillscan_dataset_{digest[:12]}_"
+                    )
+                    rt.extract_dataset_archive(payload, extract_root)
+                    upload_roots[digest] = extract_root
+                pairs = rt.discover_dataset_pairs(extract_root)
+                audit = rt.audit_dataset(pairs)
+                loaders = rt.build_uploaded_loaders(
+                    pairs,
+                    target_size=target_size,
+                    batch_size=batch_size,
+                    max_train=max_train,
+                    workers=0,
+                )
+                train_loader = loaders["train"]
+                validation_loader = loaders["validation"]
+                test_loader = loaders["test"]
+                dataset_summary.update(vars(audit))
+                if audit.validation_positive == 0:
+                    dataset_summary["warning"] = (
+                        "The validation split contains no positive oil masks, so "
+                        "recall and overlap cannot be estimated."
+                    )
+                elif audit.validation_clean == 0:
+                    dataset_summary["warning"] = (
+                        "The validation split contains no clean-water images, so its "
+                        "false-positive rate cannot be estimated."
+                    )
+            status.write(f"Training batches: {len(train_loader):,}")
+            status.write(f"Validation batches: {len(validation_loader):,}")
+            if dataset_summary.get("warning"):
+                status.warning(dataset_summary["warning"])
+            status.update(label="Dataset ready", state="complete")
+
+        training_model = get_model(model_name)
+        if warm_start:
+            source_model = get_runtime_model(model_name)
+            if source_model is None:
+                st.warning("The current checkpoint was unavailable; training from scratch.")
+            else:
+                training_model.load_state_dict(
+                    {
+                        key: value.detach().cpu().clone()
+                        for key, value in source_model.state_dict().items()
+                    }
+                )
+
+        config = rt.TrainingConfig(
+            model_name=model_name,
+            epochs=epochs,
+            batch_size=batch_size,
+            target_size=target_size,
+            learning_rate=learning_rate,
+            patience=3 if profile == "Community Cloud trial" else 5,
+            max_minutes=max_minutes,
+            seed=42,
+            use_amp=True,
+        )
+        epoch_rows = []
+
+        def update_progress(record, epoch, total):
+            epoch_rows.append(record)
+            progress.progress(
+                min(1.0, epoch / total),
+                text=(
+                    f"Epoch {epoch}/{total} · IoU {record['iou']:.3f} · "
+                    f"recall {record['recall']:.3f} · threshold "
+                    f"{record['threshold']:.2f}"
+                ),
+            )
+            live_metrics.markdown(
+                f"**Loss:** {record['train_loss']:.4f} &nbsp; · &nbsp; "
+                f"**Dice:** {record['dice']:.3f} &nbsp; · &nbsp; "
+                f"**Precision:** {record['precision']:.3f} &nbsp; · &nbsp; "
+                f"**Recall:** {record['recall']:.3f}"
+            )
+            chart.line_chart(
+                {
+                    "Validation IoU": [row["iou"] for row in epoch_rows],
+                    "Validation recall": [row["recall"] for row in epoch_rows],
+                    "Validation precision": [row["precision"] for row in epoch_rows],
+                },
+                x_label="Epoch",
+                y_label="Score",
+            )
+
+        result = rt.train_candidate(
+            training_model,
+            train_loader,
+            validation_loader,
+            config,
+            progress_callback=update_progress,
+        )
+        test_metrics = None
+        if test_loader is not None and len(test_loader.dataset):
+            test_metrics, _ = rt.evaluate_thresholds(
+                result["model"],
+                test_loader,
+                torch.device("cpu"),
+                thresholds=(result["best_threshold"],),
+            )
+
+        checkpoint = rt.checkpoint_bytes(result["model"])
+        candidate_path, candidate_sha = rt.write_candidate_checkpoint(
+            checkpoint, _candidate_directory(), model_name
+        )
+        report = {key: value for key, value in result.items() if key != "model"}
+        report["dataset"] = dataset_summary
+        report["test_metrics"] = test_metrics
+        report["checkpoint_sha256"] = candidate_sha
+        report["created_at_utc"] = datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+        candidate = {
+            **report,
+            "path": str(candidate_path),
+            "sha256": candidate_sha,
+            "report_json": json.dumps(report, indent=2),
+        }
+        st.session_state.setdefault("_training_candidates", {})[model_name] = candidate
+        progress.progress(1.0, text="Candidate training and validation completed")
+        st.success(
+            "The candidate checkpoint is ready. Review its validation and test "
+            "metrics before activating it."
+        )
+        _display_candidate(candidate)
+    except Exception as exc:
+        LOGGER.exception("Retraining workflow failed")
+        progress.empty()
+        st.error(
+            "The retraining run stopped safely. The published model was not changed."
+        )
+        with st.expander("Training diagnostics"):
+            st.code(f"{type(exc).__name__}: {exc}")
+
+
 def _severity_for(oil_pct: float):
     if oil_pct < 1:
         return ("CLEAN", "#00D4AA", "alert-ok",
@@ -1259,7 +1748,7 @@ def _build_text_report(info, meta, model_label, severity, accuracy_mode, thresho
     """Assemble a plain-text incident report for download."""
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     L = []
-    L.append("SPILLSCAN AI — OIL SPILL DETECTION REPORT")
+    L.append("SPILLSCAN — OIL SPILL DETECTION REPORT")
     L.append("=" * 52)
     L.append(f"Generated       : {ts}")
     L.append(f"Model           : {model_label}")
@@ -1452,14 +1941,30 @@ def page_predict():
                 index=default_idx,
                 help="Pick a segmentation model. The default is the best-performing one on test data."
             )
-            if results and selected_model in results:
+            selected_candidate = _active_candidate(selected_model)
+            if selected_candidate:
+                candidate_metrics = selected_candidate.get("best_metrics", {})
+                st.success(
+                    f"Session candidate active · validation IoU "
+                    f"{candidate_metrics.get('iou', 0):.3f} · recall "
+                    f"{candidate_metrics.get('recall', 0):.3f}"
+                )
+            elif results and selected_model in results:
                 m = results[selected_model]['test_metrics']
                 st.caption(f"Test IoU **{m['iou']:.3f}** · Dice **{m['dice']:.3f}** · "
                            f"Accuracy **{m['accuracy']:.3f}**")
         with col2:
             compare_all = st.toggle("Compare all 3 models", value=False,
                                     help="Run every model and show predictions side-by-side")
-            threshold = st.slider("Detection threshold", 0.55, 0.90, 0.65, 0.05,
+            threshold_default = (
+                float(selected_candidate["best_threshold"])
+                if selected_candidate
+                else float(
+                    (results or {}).get(selected_model, {}).get("best_threshold", 0.65)
+                )
+            )
+            threshold = st.slider("Detection threshold", 0.30, 0.90,
+                                  min(0.90, max(0.30, threshold_default)), 0.05,
                                   help="Minimum model probability for a pixel to count as a "
                                        "candidate. Higher = stricter. Confirmation also "
                                        "requires a decisive high-confidence core, so this "
@@ -1467,10 +1972,17 @@ def page_predict():
                                        "weak, ambiguous signal to be reported as oil.")
             accuracy_mode = st.selectbox(
                 "🎯 Detection mode",
-                ["High (8× TTA)", "Maximum (3-model ensemble)", "Standard (fast)"],
+                [
+                    "High (8× TTA)",
+                    "Detailed (overlapping tiles)",
+                    "Maximum (3-model ensemble)",
+                    "Standard (fast)",
+                ],
                 index=0,
                 help="High: averages 8 rotated/flipped passes of one model for steadier, "
-                     "more stable masks. Maximum: combines all three models and reports "
+                     "more stable masks. Detailed: preserves small features with "
+                     "overlapping native-resolution tiles plus a global view. Maximum: "
+                     "combines all three models and reports "
                      "how strongly they agree (consensus-checked, a little slower). "
                      "Standard: a single fast pass. These reduce run-to-run noise; they "
                      "do not change the underlying model accuracy.",
@@ -1565,22 +2077,47 @@ def page_predict():
     disp_img.thumbnail((DISPLAY_MAX, DISPLAY_MAX), Image.BILINEAR)
     disp_arr = np.asarray(disp_img.convert("RGB"))
 
+    quality = det.assess_image_quality(disp_arr)
+    with st.container(border=True):
+        q1, q2 = st.columns([1, 4])
+        with q1:
+            st.metric("Capture quality", f"{quality['score']:.0f}/100")
+            st.caption(quality["grade"])
+        with q2:
+            if quality["warnings"]:
+                st.markdown("**Image-quality checks**")
+                for warning in quality["warnings"]:
+                    st.caption(f"• {warning}")
+            else:
+                st.markdown("**Image-quality checks passed**")
+                st.caption("Contrast, sharpness, exposure and resolution are suitable for screening.")
+
     _MODE_MAP = {
-        "Standard (fast)": ("off", False),
-        "High (8× TTA)": ("high", False),
-        "Maximum (3-model ensemble)": ("high", True),
+        "Standard (fast)": ("off", False, False),
+        "High (8× TTA)": ("high", False, False),
+        "Detailed (overlapping tiles)": ("standard", False, True),
+        "Maximum (3-model ensemble)": ("high", True, False),
     }
-    tta_level, use_ensemble = _MODE_MAP.get(accuracy_mode, ("high", False))
+    tta_level, use_ensemble, use_tiles = _MODE_MAP.get(
+        accuracy_mode, ("high", False, False)
+    )
 
     if not compare_all:
         model_label = "Ensemble · 3 models" if use_ensemble else selected_model
+        if selected_candidate and not use_ensemble:
+            model_label = f"{selected_model} · session candidate"
         # Cache the raw (small) probability map per (image, model/ensemble, mode)
         # so reruns — saving a location, nudging the threshold — reuse it instead
         # of re-running the model or tripping the cooldown.
-        ckey = (fkey, "ensemble" if use_ensemble else selected_model, accuracy_mode)
+        runtime_key = (
+            tuple((name, _runtime_signature(name)) for name in models_available)
+            if use_ensemble else (selected_model, _runtime_signature(selected_model))
+        )
+        ckey = (fkey, runtime_key, accuracy_mode)
         cache = st.session_state.get("_pred_cache")
         if cache and cache.get("key") == ckey:
             prob_small = cache["prob"]
+            gate_prob = cache.get("gate", prob_small)
             agree_small = cache["agree"]
             inference_ms = cache["ms"]
         else:
@@ -1590,11 +2127,12 @@ def page_predict():
                 try:
                     t0 = time.time()
                     if use_ensemble:
-                        models = [load_model(n) for n in models_available]
+                        models = [get_runtime_model(n) for n in models_available]
                         prob_small, agree_small = det.predict_ensemble(
                             models, image_tensor, tta_level=tta_level)
+                        gate_prob = prob_small
                     else:
-                        model = load_model(selected_model)
+                        model = get_runtime_model(selected_model)
                         if model is None:
                             if selected_model in MODEL_REMOTE_GDRIVE:
                                 st.error(f"Could not load model weights for: {selected_model}. "
@@ -1604,7 +2142,26 @@ def page_predict():
                                 st.error(f"Could not load model weights for: {selected_model}. "
                                          f"Make sure `saved_models/{MODEL_FILES[selected_model]}` exists.")
                             return
-                        prob_small = det.predict_prob(model, image_tensor, tta_level=tta_level)
+                        if use_tiles:
+                            prob_small = det.predict_tiled(
+                                model,
+                                disp_arr,
+                                analysis_max=192,
+                                tta_level=tta_level,
+                                batch_size=16,
+                            )
+                            # Tiled crops preserve local boundaries, but legacy
+                            # checkpoints can be overconfident without whole-scene
+                            # context. Confirmation therefore remains gated by an
+                            # independent global 8-way prediction.
+                            gate_prob = det.predict_prob(
+                                model, image_tensor, tta_level="high"
+                            )
+                        else:
+                            prob_small = det.predict_prob(
+                                model, image_tensor, tta_level=tta_level
+                            )
+                            gate_prob = prob_small
                         agree_small = None
                     inference_ms = (time.time() - t0) * 1000
                 except Exception as e:
@@ -1614,7 +2171,8 @@ def page_predict():
                     return
             st.session_state["_last_inference_ts"] = time.time()
             st.session_state["_pred_cache"] = {
-                "key": ckey, "prob": prob_small, "agree": agree_small, "ms": inference_ms,
+                "key": ckey, "prob": prob_small, "gate": gate_prob,
+                "agree": agree_small, "ms": inference_ms,
             }
 
         # Refine the coarse map up to display resolution, then decide honestly.
@@ -1624,8 +2182,29 @@ def page_predict():
         prob_full = det.refine_probability(prob_small, disp_arr)
         agree_full = (det.refine_probability(agree_small, disp_arr, use_guided=False)
                       if agree_small is not None else None)
-        decision = det.decide_detection(prob_small, prob_full, threshold,
-                                        agreement=agree_full)
+        confirmation_threshold = (
+            float(selected_candidate["confirmation_threshold"])
+            if selected_candidate and not use_ensemble
+            else (
+                float(
+                    (results or {}).get(selected_model, {}).get(
+                        "confirmation_threshold"
+                    )
+                )
+                if not use_ensemble
+                and (results or {}).get(selected_model, {}).get(
+                    "confirmation_threshold"
+                ) is not None
+                else None
+            )
+        )
+        decision = det.decide_detection(
+            gate_prob,
+            prob_full,
+            threshold,
+            agreement=agree_full,
+            confirmation_threshold=confirmation_threshold,
+        )
         status = decision["status"]
         mask_bool = decision["mask"]
         info = decision["info"]
@@ -1778,7 +2357,10 @@ def page_predict():
 
         # Cache raw probabilities per (image, models) so reruns (saving a
         # location, changing the threshold) don't re-run every model again.
-        ckey = (fkey, tuple(models_available))
+        ckey = (
+            fkey,
+            tuple((name, _runtime_signature(name)) for name in models_available),
+        )
         cache = st.session_state.get("_pred_cache_cmp")
         if cache and cache.get("key") == ckey:
             raw_probs = cache["raw"]
@@ -1790,7 +2372,7 @@ def page_predict():
             failed_models = []
             with st.spinner("Running all models…"):
                 for name in models_available:
-                    m = load_model(name)
+                    m = get_runtime_model(name)
                     if m is None:
                         failed_models.append(name)
                         continue
@@ -1810,7 +2392,15 @@ def page_predict():
             # single-model view uses, so each model can only report a confirmed
             # detection when its own probabilities are decisively confident.
             prob_full = det.refine_probability(prob, disp_arr)
-            decision = det.decide_detection(prob, prob_full, threshold)
+            active = _active_candidate(name)
+            decision = det.decide_detection(
+                prob,
+                prob_full,
+                threshold,
+                confirmation_threshold=(
+                    float(active["confirmation_threshold"]) if active else None
+                ),
+            )
             status = decision["status"]
             confirmed = status == det.CONFIRMED_OIL
             pct = decision["info"]["coverage_pct"]
@@ -1988,17 +2578,22 @@ def page_about():
         trained on the same combined corpus so their predictions can be
         cross-checked.
 
-        - **Input:** any RGB image (satellite, drone, phone) — automatically
-          resized to 64 × 64 px for inference.
+        - **Input:** RGB satellite, drone or field imagery. Whole-scene
+          confirmation uses the model-native 64 × 64 view; detailed mode also
+          analyses overlapping 64 × 64 tiles for improved localisation.
         - **Training pipeline:** source-balanced sampling · real and synthetic
-          clean-water controls · BCE + Dice loss with an additional clean-water
-          penalty · AdamW · cosine learning-rate decay · mixed precision on
-          CUDA · early stopping and best-checkpoint restoration.
+          clean-water controls · class-aware BCE and focal Tversky loss ·
+          boundary and hard-negative penalties · AdamW · one-cycle/cosine
+          learning-rate schedules · mixed precision on CUDA · early stopping,
+          validation-threshold calibration and best-checkpoint restoration.
         - **Robustness:** synchronised flips and rotations preserve mask
           alignment; mild intensity, grayscale and noise perturbations model
           changes in illumination and sensor response.
         - **Inference:** optional 8× test-time augmentation (TTA) averages
-          rotated and flipped views for more stable probability maps.
+          rotated and flipped views for more stable probability maps. Ensemble
+          detections require sufficient model agreement.
+        - **Quality control:** blur, contrast, exposure, glare and resolution
+          checks identify images that need a better capture before interpretation.
         - **Post-processing:** morphological opening + closing and a minimum
           connected-component area filter remove small specks before the
           contour is drawn.
@@ -2128,6 +2723,8 @@ def main():
         page_architectures()
     elif page == "Training Results":
         page_training_results()
+    elif page == "Retrain Models":
+        page_retrain()
     elif page == "Model Comparison":
         page_comparison()
     elif page == "Detect Oil Spill":
