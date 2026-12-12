@@ -38,6 +38,14 @@ Uploaded images are processed in memory. The application does not persist them t
 
 To try the result, open **Detect Oil Spill → Examples** and choose the PALSAR satellite tile or a clean-water photograph. **Visual analysis** shows the oriented original and the model overlay side by side. The PNG export includes both panels, the checkpoint identity and the screening result. **Scan History** reopens the same report during the session.
 
+### Interpreting a broad prediction
+
+SpillScan 2.2.1 checks whether the model can locate a boundary before reporting predicted coverage. When the initial pixel mask covers at least 85% of the frame, the detector looks for a bounded region at its scene threshold. For the default compact DeepLabV3+ eight-view detector, a positive scene with an unbounded core also receives an overlapping-tile check. The displayed region must have support from both predictions. If these checks cannot locate a region, the app shows the original photograph and reports coverage as unavailable. The probability map remains available for inspection.
+
+The release was compared with 2.2.0 on the same 2,288 held-out images, with unchanged weights and default settings. Overlays covering at least 90% of a frame fell from 228 to zero. The earlier overlay covered at least 90% of 34 images labelled clean. The updated detector withheld a boundary in 81 cases. Across all visible ROIs, pixel precision rose from 54.4% to 57.9%, recall fell from 78.6% to 61.7%, and pooled display-mask IoU fell from 0.474 to 0.426. Large genuine slicks can also yield unresolved predictions. The initial screening metrics below measure the whole-image model before this boundary check. [Paired evaluation](results/full_data/localization.json)
+
+On the reported boat-and-wake photograph, the previous release selected the entire frame. The updated default detector selected a tile-supported region covering 41.7%. This is a validation-source demonstration. Its reference annotation is a rectangle containing background water, so it cannot establish the exact slick edge.
+
 ## Model architectures
 
 The full-data research run uses compact variants of all three network families. Each has a 16 × 16 skip connection, an 8 × 8 context stage and a native-resolution pixel head that receives RGB values and local contrast. The CNN learns convolutional context, the DeepLabV3+ variant combines residual features with atrous convolutions at rates 1, 2 and 3, and the hybrid applies two-head self-attention across the 64 spatial tokens. All parameters were trained from scratch.
@@ -370,6 +378,6 @@ The appropriate next research step is a geographically stratified external evalu
 @software{spillscan_2026,
   title  = {SpillScan: Multi-model oil-spill segmentation from SAR, aerial and UAV imagery},
   year   = {2026},
-  note   = {Research software, version 2.2.0}
+  note   = {Research software, version 2.2.1}
 }
 ```

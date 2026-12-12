@@ -19,12 +19,15 @@ from interface.checkpoints import (
     get_runtime_model, load_results, runtime_signature, using_compact_models,
 )
 from interface.training import page_retrain
-from interpretation import recommended_actions as _recommended_actions, status_presentation as _status_presentation
+from interpretation import (
+    UNRESOLVED_BOUNDARY, UNRESOLVED_CAPTION, localized_region_name,
+    recommended_actions as _recommended_actions, status_presentation as _status_presentation,
+)
 from model_store import MODEL_DIR, MODEL_FILES, MODEL_NAMES, MODEL_REMOTE_GDRIVE, RESULTS_DIR, compact_available
 from visual_report import overlay_image, region_caption, report_png
 
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 # Longest side (px) the annotated overlay is rendered at. The coarse model
 # output is refined and drawn on this higher-resolution image so the highlight
 # follows a smooth, edge-snapped boundary instead of a blocky 64px square.
@@ -139,9 +142,6 @@ def extract_image_metadata(uploaded_file):
     return meta
 
 
-SEVERITY_RANK = {"CLEAR": 0, "CLEAN": 0, "INCONCLUSIVE": 1,
-                 "LOW": 1, "MODERATE": 2, "HIGH": 3, "SEVERE": 4}
-
 AUTHORITY_HOTLINES = [
     ("🇺🇸  United States",  "NOAA / US Coast Guard National Response Center", "1-800-424-8802", "https://nrc.uscg.mil/"),
     ("🇪🇺  European Union", "EMSA — European Maritime Safety Agency",         "+351 21 1209 200", "https://www.emsa.europa.eu/"),
@@ -172,7 +172,7 @@ def _sanitize_csv_cell(value):
 
 
 def record_scan(severity_label, oil_pct, model_name, meta, thumbnail_png_bytes=None,
-                scan_key=None, checkpoints=""):
+                scan_key=None, checkpoints="", localization_method="pixel_threshold"):
     """Record a scan in the in-session history (capped at 25 most recent).
 
     `scan_key` identifies one logical analysis (same image/model/threshold). When
@@ -183,7 +183,9 @@ def record_scan(severity_label, oil_pct, model_name, meta, thumbnail_png_bytes=N
     entry = {
         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "severity": severity_label,
-        "oil_pct": float(oil_pct),
+        "oil_pct": float(oil_pct) if oil_pct is not None else None,
+        "localization_unresolved": localization_method == "unresolved",
+        "localization_method": localization_method,
         "model": model_name,
         "checkpoints": checkpoints,
         "lat": meta.get("lat") if meta else None,
@@ -379,6 +381,7 @@ def _build_text_report(info, meta, model_label, severity, accuracy_mode, thresho
     L.append(f"Detection mode  : {accuracy_mode}")
     L.append(f"Sensitivity     : {threshold:.2f}")
     L.append("")
+    extent = localized_region_name(info.get("localization_method"))
     L.append("RESULT")
     L.append("-" * 52)
     if status != "confirmed_oil":
@@ -389,11 +392,17 @@ def _build_text_report(info, meta, model_label, severity, accuracy_mode, thresho
         L.append("Diagnostic figures (unverified — do not treat as an oil measurement):")
         peak = max_prob if max_prob is not None else info['max_confidence']
         L.append(f"  Peak model confidence  : {peak:.3f}")
-        L.append(f"  Candidate signal area  : {info['coverage_pct']:.2f}% of frame")
+        if info.get("localization_unresolved"):
+            L.append(f"  Region boundary        : {UNRESOLVED_BOUNDARY}")
+            L.append("  Predicted coverage     : Unavailable")
+        else:
+            L.append(f"  {extent or 'Candidate signal area':<21}: {info['coverage_pct']:.2f}% of frame")
         L.append("")
     else:
         L.append(f"Predicted extent     : {severity}")
-        L.append(f"Predicted coverage   : {info['coverage_pct']:.2f}% of frame")
+        L.append(f"{extent or 'Predicted coverage':<21}: {info['coverage_pct']:.2f}% of frame")
+        if extent and reason:
+            L.append(f"Boundary selection   : {reason}")
         L.append(f"Candidate regions    : {info['n_slicks']}")
         L.append(f"Largest region       : {info['largest_pct']:.2f}% of frame")
         L.append(f"Mean confidence      : {info['mean_confidence']:.3f}")
@@ -439,13 +448,39 @@ def _build_text_report(info, meta, model_label, severity, accuracy_mode, thresho
 def _render_overlay(display_rgb, mask, info, model_label, status, checkpoints):
     """Display aligned photo/ROI views and return their labelled PNG export."""
     overlay = overlay_image(display_rgb, mask, info["slicks"], status)
-    caption = region_caption(status, info["coverage_pct"])
+    caption = region_caption(status, info["coverage_pct"],
+                             localization_unresolved=info.get("localization_unresolved", False),
+                             localization_method=info.get("localization_method"))
     original_column, region_column = st.columns(2)
     original_column.image(display_rgb, caption="Original image", output_format="PNG", width="stretch")
     region_column.image(overlay, caption=f"Region of interest · {caption}",
                         output_format="PNG", width="stretch")
     st.caption(f"{model_label} · {checkpoints}")
     return report_png(display_rgb, overlay, model_label, caption, checkpoints)
+
+
+def _boundary_retry(model_name, record, image_key, display_rgb):
+    """Provide the validated DeepLab tile check, computed only for unresolved cores."""
+    if model_name != "DeepLabV3+" or record.get("profile") != "compact" or not record.get("screening"):
+        return None
+
+    def aligned_tiles():
+        key = (image_key, runtime_signature(model_name))
+        cache = st.session_state.get("_boundary_tiles", {})
+        if cache.get("key") != key:
+            model = get_runtime_model(model_name)
+            if model is None:
+                return None
+            try:
+                scores = det.predict_tiled(model, display_rgb, analysis_max=192, tta_level="standard")
+            except (RuntimeError, ValueError):
+                st.warning("The overlapping-tile boundary check could not run for this image.")
+                return None
+            cache = {"key": key, "scores": scores}
+            st.session_state["_boundary_tiles"] = cache
+        return det.refine_probability(cache["scores"], display_rgb)
+
+    return aligned_tiles
 
 
 def page_predict():
@@ -662,17 +697,23 @@ def page_predict():
             threshold,
             agreement=agree_full,
             confirmation_threshold=confirmation_threshold,
+            tiled_probability=(
+                _boundary_retry(selected_model, model_record, fkey, disp_arr)
+                if tta_level == "high" and not use_ensemble and not use_tiles else None
+            ),
         )
         status = decision["status"]
         mask_bool = decision["mask"]
         info = decision["info"]
 
-        oil_percentage = info["coverage_pct"]
+        unresolved = decision.get("localization_unresolved", False)
+        method = decision.get("localization_method", "unresolved" if unresolved else "pixel_threshold")
+        extent_label = localized_region_name(method) or "Predicted coverage"
+        oil_percentage = None if unresolved else info["coverage_pct"]
         max_conf = info["max_confidence"]
         confirmed = status == det.CONFIRMED_OIL
-        has_oil = confirmed
         sev_label, sev_color, sev_class, sev_desc, _ = \
-            _status_presentation(status, oil_percentage)
+            _status_presentation(status, oil_percentage, localization_unresolved=unresolved, localization_method=method)
 
         if confirmed:
             st.markdown(
@@ -685,7 +726,7 @@ def page_predict():
                         <div style="margin-top:6px;">{sev_desc}</div>
                     </div>
                     <div style="text-align:right;">
-                        <div style="font-size:.78rem; letter-spacing:.1em; opacity:.75;">FLAGGED AREA</div>
+                        <div style="font-size:.78rem; letter-spacing:.1em; opacity:.75;">{extent_label.upper()}</div>
                         <div style="font-size:2rem; font-weight:700;">{oil_percentage:.1f}%</div>
                         <div style="font-size:.85rem; opacity:.8;">Max confidence {max_conf:.2f}</div>
                     </div>
@@ -714,7 +755,7 @@ def page_predict():
         # otherwise they are clearly framed as unverified diagnostics.
         if confirmed:
             m1, m2, m3, m4 = st.columns(4)
-            with m1: st.metric("Predicted coverage", f"{info['coverage_pct']:.1f}%")
+            with m1: st.metric(extent_label, f"{info['coverage_pct']:.1f}%")
             with m2: st.metric("Candidate regions", f"{info['n_slicks']}")
             with m3: st.metric("Largest region", f"{info['largest_pct']:.1f}%")
             with m4: st.metric("Mean confidence", f"{info['mean_confidence']:.2f}")
@@ -734,14 +775,16 @@ def page_predict():
                     st.metric("Peak confidence", f"{info['max_confidence']:.2f}")
             with m8: st.metric("Inference", f"{inference_ms:.0f} ms")
         else:
-            d_cov = decision["candidate_cov"] * 100.0
             m1, m2, m3 = st.columns(3)
-            with m1: st.metric("Peak model confidence", f"{decision['max_prob']:.2f}",
-                               help="Highest probability the model assigned to any pixel. "
-                                    "It never reached the bar required to confirm oil.")
-            with m2: st.metric("Candidate signal area", f"{d_cov:.0f}%",
-                               help="Fraction of the frame the model weakly flagged. This "
-                                    "is NOT a confirmed oil measurement.")
+            m1.metric("Peak model confidence", f"{decision['max_prob']:.2f}",
+                      help="Highest probability the model assigned to any pixel.")
+            if unresolved:
+                m2.metric("Predicted coverage", "Unavailable", help=UNRESOLVED_BOUNDARY)
+            elif localized_region_name(method):
+                m2.metric(extent_label, f"{info['coverage_pct']:.1f}%")
+            else:
+                m2.metric("Candidate signal area", f"{decision['candidate_cov']:.0%}",
+                          help="Fraction of the frame showing an unverified signal.")
             with m3: st.metric("Inference", f"{inference_ms:.0f} ms")
             st.caption("These figures are diagnostic only — there is no confirmed oil "
                        "detection in this image.")
@@ -773,10 +816,13 @@ def page_predict():
                 heatmap, caption="Oil probability · dark 0 to pale yellow 1",
                 output_format="PNG", width="stretch",
             )
-            mask_column.image(
-                mask_bool.astype(np.uint8) * 255, caption="Region mask · white pixels are selected",
-                output_format="PNG", width="stretch",
-            )
+            if unresolved:
+                mask_column.caption(UNRESOLVED_CAPTION)
+            else:
+                mask_column.image(
+                    mask_bool.astype(np.uint8) * 255, caption="Region mask · white pixels are selected",
+                    output_format="PNG", width="stretch",
+                )
 
         report_txt = _build_text_report(info, meta, model_label, sev_label,
                                         accuracy_mode, threshold,
@@ -788,21 +834,22 @@ def page_predict():
             st.download_button(
                 "📥  Download report (PNG)", data=report_bytes,
                 file_name=f"spillscan_{model_label.replace(' ','_').replace('·','')}_{fname_tag}.png",
-                mime="image/png", type="primary", width="stretch",
+                mime="image/png", type="primary", width="stretch", on_click="ignore",
             )
         with d2:
             st.download_button(
                 "📄  Download report (text)", data=report_txt,
                 file_name=f"spillscan_{fname_tag}_report.txt",
-                mime="text/plain", width="stretch",
+                mime="text/plain", width="stretch", on_click="ignore",
             )
 
         # Only surface the "report this spill" hotlines for a CONFIRMED detection.
         if confirmed:
             render_authority_panel(sev_label)
-        record_scan(sev_label, oil_percentage if confirmed else 0.0,
+        record_scan(sev_label, oil_percentage if confirmed else None,
                     model_label, meta, report_bytes,
-                    scan_key=(ckey, round(float(threshold), 3)), checkpoints=checkpoints)
+                    scan_key=(ckey, round(float(threshold), 3)), checkpoints=checkpoints,
+                    localization_method=method)
 
     else:
         st.markdown("### Side-by-side model comparison")
@@ -852,17 +899,21 @@ def page_predict():
                 confirmation_threshold=model_record.get("screening", {}).get(
                     "confirmation_threshold", model_record.get("confirmation_threshold")
                 ),
+                tiled_probability=_boundary_retry(name, model_record, fkey, disp_arr),
             )
             status = decision["status"]
             confirmed = status == det.CONFIRMED_OIL
-            pct = decision["info"]["coverage_pct"]
-            label, color, css, _, _ = _status_presentation(status, pct)
+            unresolved = decision.get("localization_unresolved", False)
+            method = decision.get("localization_method", "unresolved" if unresolved else "pixel_threshold")
+            pct = None if unresolved else decision["info"]["coverage_pct"]
+            label, color, css, _, _ = _status_presentation(status, pct, localization_unresolved=unresolved, localization_method=method)
+            caption = region_caption(status, pct, localization_unresolved=unresolved, localization_method=method)
             all_predictions[name] = {
                 'prob_full': prob_full, 'clean': decision["mask"], 'pct': pct,
                 'slicks': decision["info"]["slicks"],
                 'status': status, 'confirmed': confirmed,
                 'label': label, 'color': color, 'css': css,
-                'cand_cov': decision["candidate_cov"] * 100.0,
+                'method': method, 'caption': caption,
             }
 
         if failed_models:
@@ -878,8 +929,9 @@ def page_predict():
         for i, (name, p) in enumerate(all_predictions.items()):
             with cols[i]:
                 # Show a real coverage % only for a confirmed detection.
-                readout = (f"{p['pct']:.1f}% oil" if p['confirmed']
-                           else "unverified")
+                readout = f"{p['pct']:.1f}% oil" if p["confirmed"] else "unverified"
+                if p["method"] == "unresolved" or localized_region_name(p["method"]):
+                    readout = p["caption"]
                 st.markdown(
                     f"""<div class="{p['css']}" style="text-align:center;">
                     <div style="font-size:.75rem; opacity:.7;">{name}</div>
@@ -894,7 +946,7 @@ def page_predict():
         for (name, prediction), column in zip(all_predictions.items(), st.columns(len(all_predictions))):
             overlay = overlay_image(disp_arr, prediction["clean"], prediction["slicks"],
                                     prediction["status"])
-            column.image(overlay, caption=f"{name} · Region of interest", output_format="PNG", width="stretch")
+            column.image(overlay, caption=f"{name} · {prediction['caption']}", output_format="PNG", width="stretch")
             heatmap = colormaps["inferno"](prediction["prob_full"], bytes=True)[..., :3]
             column.image(heatmap, caption=f"{name} · Oil probability (dark 0, bright 1)", width="stretch")
 
@@ -902,36 +954,24 @@ def page_predict():
         report_model, report_prediction = max(
             all_predictions.items(),
             key=lambda item: (item[1]["confirmed"], item[1]["status"] == det.INCONCLUSIVE,
-                              item[1]["pct"]),
+                              item[1]["pct"] if item[1]["pct"] is not None else -1),
         )
         report_overlay = overlay_image(disp_arr, report_prediction["clean"],
                                        report_prediction["slicks"], report_prediction["status"])
         report_bytes = report_png(disp_arr, report_overlay, report_model,
-                                  region_caption(report_prediction["status"], report_prediction["pct"]),
-                                  checkpoints)
+                                  report_prediction["caption"], checkpoints)
         compare_label = f"Compare ({len(all_predictions)} models)"
-        confirmed_preds = [p for p in all_predictions.values() if p['confirmed']]
-        if confirmed_preds:
-            worst = max(confirmed_preds,
-                        key=lambda p: SEVERITY_RANK.get(p['label'], 0))
-            render_authority_panel(worst['label'])
-            record_scan(worst['label'], worst['pct'], compare_label,
-                        meta, report_bytes,
-                        scan_key=("compare", ckey, tuple(all_predictions), round(float(threshold), 3)),
-                        checkpoints=checkpoints)
+        if report_prediction["confirmed"]:
+            render_authority_panel(report_prediction["label"])
         else:
-            any_inconcl = any(p['status'] == det.INCONCLUSIVE
-                              for p in all_predictions.values())
-            st.info("No model produced a confident oil detection on this image. "
-                    + ("At least one model flagged a weak, ambiguous signal — "
-                       "treat it as unverified and re-capture for a clearer read."
-                       if any_inconcl else
-                       "No oil-like signature stood out, but this is not a "
-                       "guarantee the water is clean."))
-            record_scan("INCONCLUSIVE" if any_inconcl else "CLEAR", 0.0,
-                        compare_label, meta, report_bytes,
-                        scan_key=("compare", ckey, tuple(all_predictions), round(float(threshold), 3)),
-                        checkpoints=checkpoints)
+            st.info(f"Comparison result · {report_prediction['caption']}")
+        record_scan(
+            report_prediction["label"],
+            report_prediction["pct"] if report_prediction["confirmed"] else None,
+            compare_label, meta, report_bytes,
+            scan_key=("compare", ckey, tuple(all_predictions), round(float(threshold), 3)),
+            checkpoints=checkpoints, localization_method=report_prediction["method"],
+        )
 
 
 def page_history():
@@ -967,14 +1007,17 @@ def page_history():
             "Preview a scan", range(len(previews)),
             format_func=lambda i: f"{previews[i]['ts']} · {previews[i]['model']} · {previews[i]['severity']}",
         )
-        st.image(previews[selected]["thumb"], caption="Saved visual report", width="stretch")
+        saved_caption = (f"Saved visual report · {UNRESOLVED_CAPTION}"
+                         if previews[selected].get("localization_unresolved") else "Saved visual report")
+        st.image(previews[selected]["thumb"], caption=saved_caption, output_format="PNG", width="stretch")
 
     try:
         import pandas as pd
         df = pd.DataFrame([{
             "When": h["ts"],
             "Severity": h["severity"],
-            "Predicted oil (%)": round(h["oil_pct"], 2) if h["severity"] in {"LOW", "MODERATE", "HIGH", "SEVERE"} else None,
+            "Region": UNRESOLVED_CAPTION if h.get("localization_unresolved") else localized_region_name(h.get("localization_method")),
+            "Predicted oil (%)": round(h["oil_pct"], 2) if h.get("oil_pct") is not None and h["severity"] in {"LOW", "MODERATE", "HIGH", "SEVERE"} else None,
             "Model": h["model"],
             "Checkpoints": h.get("checkpoints", ""),
             "GPS": (f"{h['lat']:.4f}, {h['lng']:.4f}"
@@ -987,7 +1030,7 @@ def page_history():
             "Export history as CSV",
             data=df.to_csv(index=False).encode(),
             file_name=f"spillscan_history_{datetime.now().strftime('%Y%m%d_%H%M')}.csv",
-            mime="text/csv",
+            mime="text/csv", on_click="ignore",
         )
     except Exception:
         for h in history:

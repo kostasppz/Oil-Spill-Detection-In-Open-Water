@@ -8,6 +8,7 @@ from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 from scipy.ndimage import binary_erosion
 
 from detection import CONFIRMED_OIL, INCONCLUSIVE
+from interpretation import UNRESOLVED_CAPTION, localized_region_name
 
 
 def overlay_image(display_rgb, mask, slicks, status):
@@ -38,7 +39,12 @@ def overlay_image(display_rgb, mask, slicks, status):
     return result
 
 
-def region_caption(status, coverage_pct):
+def region_caption(status, coverage_pct, *, localization_unresolved=False, localization_method=None):
+    if localization_unresolved:
+        return UNRESOLVED_CAPTION
+    region = localized_region_name(localization_method)
+    if region:
+        return f"{region} covers {coverage_pct:.1f}% of the frame"
     if status == CONFIRMED_OIL:
         return f"Suspected oil covers {coverage_pct:.1f}% of the frame"
     if status == INCONCLUSIVE:
@@ -68,6 +74,7 @@ def report_png(original, overlay, model_name, caption, checkpoints=""):
     for index, line in enumerate(lines):
         draw.text((padding, top + height + 32 + 20 * index), line, font=body, fill="#acc6d0")
     metadata = PngImagePlugin.PngInfo()
+    metadata.add_text("Result", caption)
     metadata.add_text("Model", model_name)
     metadata.add_text("Checkpoints", checkpoints)
     buffer = BytesIO()

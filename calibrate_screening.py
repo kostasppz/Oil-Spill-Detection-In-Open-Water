@@ -59,7 +59,7 @@ def is_alert(probability, pixel_threshold, scene_threshold):
     decision = detection.decide_detection(
         probability, probability, pixel_threshold, confirmation_threshold=scene_threshold
     )
-    return decision['status'] == detection.CONFIRMED_OIL
+    return decision['scene_alert']
 
 
 def choose_threshold(validation, pixel_threshold):

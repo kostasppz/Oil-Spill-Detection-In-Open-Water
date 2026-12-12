@@ -317,16 +317,20 @@ def refine_probability(prob_small, display_rgb, use_guided=True):
 # --------------------------------------------------------------------------- #
 # Mask cleanup + analytics                                                     #
 # --------------------------------------------------------------------------- #
+# Above this fraction, the ordinary pixel mask gives little evidence of a
+# boundary. Inspect the model's higher-confidence region before reporting area.
+BROAD_MASK_FRACTION = 0.85
+
+
 def clean_mask(mask_bool, min_area_frac=0.004):
     """Morphological open/close + remove specks smaller than `min_area_frac`."""
     mask = np.asarray(mask_bool, dtype=bool)
     if not mask.any():
         return mask
     H, W = mask.shape
-    # When almost the whole frame is flagged, morphology only erodes the borders
-    # and underreports coverage — return the raw mask (with interior holes filled).
-    if mask.mean() >= 0.85:
-        return ndimage.binary_fill_holes(mask)
+    # Preserve predicted background, including enclosed stretches of water.
+    if mask.mean() >= BROAD_MASK_FRACTION:
+        return mask.copy()
     # Gentle smoothing only — the guided filter already produced clean edges, so
     # a couple of iterations remove specks without erasing thin slicks.
     it = max(1, min(3, int(round(min(H, W) / 384))))
@@ -472,6 +476,21 @@ def _upscale_mask(mask_small, shape):
     return mask_small[np.ix_(ys, xs)]
 
 
+def _localize_broad_mask(core, native_coverage, tiled_probability, tile_threshold):
+    """Use a localized screening core or corroborate its position with tiles."""
+    if core.any() and core.mean() < BROAD_MASK_FRACTION and native_coverage < BROAD_MASK_FRACTION:
+        return core, "screening_core"
+    if tiled_probability is not None and core.any():
+        tiled = tiled_probability()
+        if tiled is not None:
+            if tiled.shape != core.shape:
+                raise ValueError("Tiled scores must align with the display probability map.")
+            supported = clean_mask(core & (tiled >= tile_threshold))
+            if 0 < supported.mean() < BROAD_MASK_FRACTION:
+                return supported, "tiled_support"
+    return np.zeros_like(core), "unresolved"
+
+
 def decide_detection(
     prob_small,
     prob_full,
@@ -479,6 +498,7 @@ def decide_detection(
     agreement=None,
     confirmation_threshold=None,
     minimum_ensemble_agreement=0.55,
+    tiled_probability=None,
 ):
     """Three-state oil decision that abstains instead of crying wolf.
 
@@ -564,8 +584,43 @@ def decide_detection(
                   "proof the water is clean — these research-grade models can "
                   "miss genuine spills.")
 
+    # A positive scene can still have an unreliable segmentation. In particular,
+    # a low calibrated pixel cutoff may include water well outside the core that
+    # triggered the scene alert. Use the fixed scene cutoff for these broad masks.
+    scene_alert = confirmed
+    localization_method = "pixel_threshold"
+    if mask.mean() >= BROAD_MASK_FRACTION:
+        core = clean_mask(prob_full >= hiconf_cutoff)
+        mask, localization_method = _localize_broad_mask(
+            core if confirmed else np.zeros_like(core),
+            hiconf_cov, tiled_probability, max(candidate_threshold, hiconf_cutoff),
+        )
+        if localization_method == "screening_core":
+            reason = (
+                f"The pixel threshold covered most of the image. The overlay shows "
+                f"only the region reaching the scene cutoff of {hiconf_cutoff:.2f}."
+            )
+        elif localization_method == "tiled_support":
+            reason = (
+                "The initial mask covered most of the frame. The highlighted "
+                "region has support from both the full image and overlapping tiles."
+            )
+        else:
+            status = INCONCLUSIVE
+            mask = np.zeros_like(mask)
+            localization_method = "unresolved"
+            reason = (
+                "The model assigned elevated scores across most of the image and "
+                "could not establish a reliable boundary. Coverage is unavailable."
+            )
+
     info = analyze_mask(mask, prob_full, agreement=agreement)
+    info["localization_method"] = localization_method
+    info["localization_unresolved"] = localization_method == "unresolved"
     return {
+        "scene_alert": scene_alert,
+        "localization_method": localization_method,
+        "localization_unresolved": info["localization_unresolved"],
         "status": status,
         "reason": reason,
         "mask": mask,

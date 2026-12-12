@@ -138,15 +138,15 @@ def _source_table(record):
         st.caption("The clean-image rate counts a photograph when at least one pixel crosses the segmentation threshold.")
 
 
-def _scene_screening(record):
+def _scene_screening(record, results_directory):
     screening = record.get("screening", {})
     test = screening.get("test", {})
     if not test.get("pooled"):
         return
-    st.subheader("Held-out scene alerts")
+    st.subheader("Whole-image screening on held-out scenes")
     st.write(
         "An alert requires a sufficiently confident region after the model averages eight views. "
-        "Sensitivity counts positive scenes with any alert. A correct scene alert can still have an inaccurate boundary."
+        "This table measures the initial screening signal before the app checks whether it can locate a boundary."
     )
     st.caption(
         f"Pixel threshold {screening['pixel_threshold']:.2f} · "
@@ -167,6 +167,20 @@ def _scene_screening(record):
                  column_config={name: st.column_config.NumberColumn(format="percent")
                                 for name in ("Sensitivity", "False alert rate")})
     st.caption("A blank rate means that the source has no scenes in the corresponding reference class.")
+
+    path = Path(results_directory) / "full_data" / "localization.json"
+    if record.get("model_name") == "DeepLabV3+" and path.is_file():
+        study = json.loads(path.read_text(encoding="utf-8"))
+        if study["checkpoint_sha256"] == record.get("checkpoint_sha256"):
+            scores = study["results"]["current"]["pooled"]
+            st.subheader("After the boundary check")
+            st.write(
+                f"On {scores['scenes']:,} test images the default detector produced localized alerts "
+                f"on {scores['confirmed_positive']:,} of {scores['positive_scenes']:,} positive scenes "
+                f"and {scores['confirmed_negative']} of {scores['negative_scenes']} negative scenes. "
+                f"It withheld a region on {scores['unresolved_localizations']} images with broad scores. "
+                f"Display-mask IoU was {scores['pooled_roi_iou']:.3f}."
+            )
 
 
 def _baseline_comparison(records, results_directory):
@@ -273,7 +287,7 @@ def training_results(results, results_directory):
                  hide_index=True, width="stretch")
     st.caption("IoU measures the overlap between predicted and labelled foreground. Recall measures how much labelled foreground was recovered.")
     _source_table(record)
-    _scene_screening(record)
+    _scene_screening(record, results_directory)
     if record.get("profile") == "compact":
         return
     stem = model.replace(" ", "_").replace("+", "plus")
@@ -306,7 +320,7 @@ def comparison(results, results_directory):
         _baseline_comparison(available, results_directory)
         selected = st.selectbox("Architecture for source breakdown", list(available))
         _source_table(available[selected])
-        _scene_screening(available[selected])
+        _scene_screening(available[selected], results_directory)
     st.subheader("Reading the scores")
     st.write("Precision measures how often a foreground prediction matches the annotation. "
              "Recall measures how much of the labelled foreground a model found. "

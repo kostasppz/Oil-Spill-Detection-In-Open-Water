@@ -100,3 +100,64 @@ def test_uploaded_roi_renders_and_reopens_from_history(monkeypatch, checkpoint_s
     app.radio[0].set_value("Scan History").run()
     assert not app.exception
     assert any(image.proto.imgs[0].caption == "Saved visual report" for image in app.get("image"))
+
+
+@pytest.mark.parametrize("compare_models", [False, True])
+@pytest.mark.parametrize("method", ["unresolved", "screening_core", "tiled_support"])
+def test_broad_prediction_explains_its_localization(monkeypatch, compare_models, method):
+    import streamlit as st
+    from interpretation import UNRESOLVED_CAPTION
+
+    unresolved = method == "unresolved"
+    probability = np.full((64, 64), 0.55 if method == "screening_core" else 0.99, dtype=np.float32)
+    probability[18:47, 21:40] = 0.99
+    monkeypatch.setattr(det, "predict_prob", lambda *args, **kwargs: probability)
+    tiles = np.zeros_like(probability)
+    if method == "tiled_support":
+        tiles[21:37, 17:45] = 0.99
+    monkeypatch.setattr(det, "predict_tiled", lambda *args, **kwargs: tiles)
+    downloads = {}
+    original_download = st.download_button
+
+    def capture_download(label, **kwargs):
+        downloads[kwargs["mime"]] = kwargs["data"]
+        return original_download(label, **kwargs)
+
+    monkeypatch.setattr(st, "download_button", capture_download)
+    photo = Image.new("RGB", (95, 70), (52, 94, 120))
+    upload = BytesIO()
+    photo.save(upload, format="PNG")
+    app = AppTest.from_file(str(Path(__file__).resolve().parents[1] / "app.py"), default_timeout=60).run()
+    if compare_models:
+        app.toggle[0].set_value(True)
+    app.file_uploader[0].set_value(("water.png", upload.getvalue(), "image/png")).run()
+    assert not app.exception
+    captions = [item.proto.imgs[0].caption for item in app.get("image")]
+    expected = {"unresolved": UNRESOLVED_CAPTION, "screening_core": "Higher-confidence region",
+                "tiled_support": "Tile-supported region"}[method]
+    # The independent tiled retry is validated for the compact DeepLab checkpoint.
+    expected_count = 3 if compare_models and method != "tiled_support" else 1
+    assert sum(expected in caption for caption in captions) == expected_count
+    if compare_models and method == "tiled_support":
+        assert sum("No reliable region boundary" in caption for caption in captions) == 2
+    if not compare_models:
+        assert expected.split(" · ")[0] in downloads["text/plain"]
+        if unresolved:
+            assert any(metric.label == "Predicted coverage" and metric.value == "Unavailable" for metric in app.metric)
+            assert "Predicted coverage     : Unavailable" in downloads["text/plain"]
+            assert "Candidate signal area" not in downloads["text/plain"]
+        else:
+            assert any(metric.label == expected and metric.value.endswith("%") for metric in app.metric)
+    entry = app.session_state["scan_history"][0]
+    assert entry["localization_unresolved"] is unresolved
+    assert (entry["oil_pct"] is None) is unresolved
+    with Image.open(BytesIO(entry["thumb"])) as report:
+        assert expected in report.info["Result"]
+        if compare_models and method == "tiled_support":
+            assert report.info["Model"] == "DeepLabV3+"
+        # An unresolved mask leaves both panels completely untinted.
+        matches = np.all(np.asarray(report) == [52, 94, 120], axis=2)
+        assert bool(np.count_nonzero(matches) == 2 * photo.width * photo.height) == unresolved
+    app.radio[0].set_value("Scan History").run()
+    assert not app.exception
+    assert expected in downloads["text/csv"].decode()

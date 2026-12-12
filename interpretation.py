@@ -3,8 +3,37 @@
 import detection as det
 
 
-def status_presentation(status, coverage):
+UNRESOLVED_BOUNDARY = "No reliable region boundary"
+UNRESOLVED_CAPTION = f"{UNRESOLVED_BOUNDARY} · coverage unavailable"
+
+
+# The method labels are shared by the live view, downloads and scan history.
+LOCALIZED_REGIONS = {
+    "screening_core": (
+        "Higher-confidence region",
+        "Coverage measures the higher-confidence region that reaches the scene cutoff.",
+    ),
+    "tiled_support": (
+        "Tile-supported region",
+        "Coverage measures pixels supported by both the whole-scene prediction and overlapping tile predictions.",
+    ),
+    "corroborated": (
+        "Corroborated region",
+        "Coverage measures the corroborated region shown on the image.",
+    ),
+}
+
+
+def localized_region_name(method):
+    region = LOCALIZED_REGIONS.get(method)
+    return region[0] if region else None
+
+
+def status_presentation(status, coverage, *, localization_unresolved=False, localization_method=None):
     """Describe predicted extent within the frame, independent of physical area."""
+    if localization_unresolved:
+        return ("INCONCLUSIVE", "#FFA502", "alert-warn",
+                f"{UNRESOLVED_BOUNDARY}. The original image is shown. Coverage is unavailable.", False)
     if status == det.INCONCLUSIVE:
         return ("INCONCLUSIVE", "#FFA502", "alert-warn",
                 "The signal is ambiguous. Review the image and acquisition conditions.", False)
@@ -19,9 +48,12 @@ def status_presentation(status, coverage):
         label, color, style = "HIGH", "#FF7F50", "alert-warn"
     else:
         label, color, style = "SEVERE", "#FF747E", "alert-danger"
-    return (label, color, style,
-            "The highlighted region meets the model’s screening threshold. "
-            "Its extent is measured in image pixels.", True)
+    if localization_method in LOCALIZED_REGIONS:
+        description = LOCALIZED_REGIONS[localization_method][1]
+    else:
+        description = ("The highlighted region meets the model’s screening threshold. "
+                       "Its extent is measured in image pixels.")
+    return label, color, style, description, True
 
 
 def recommended_actions(label):
