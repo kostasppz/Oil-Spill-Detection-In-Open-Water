@@ -1,4 +1,4 @@
-# CPU runtime used by app.py on Streamlit Community Cloud.
+# Streamlit Community Cloud deployment manifest for SpillScan 2.2.1 (CPU).
 -r requirements-common.txt
 --extra-index-url https://download.pytorch.org/whl/cpu
 torch==2.13.0+cpu; platform_system != "Darwin"

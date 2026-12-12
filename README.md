@@ -253,6 +253,8 @@ Create or update the Community Cloud application with these settings:
 
 No custom command or fixed port is required. Community Cloud installs `requirements.txt` automatically and reads `.streamlit/config.toml` from the repository root.
 
+After a push, open the public app and check the research edition in the sidebar. If the previous version persists or a module import fails during rollout, open the app menu in your Community Cloud workspace, select **Reboot**, and reload the public app when it returns.
+
 The inference application does not require Kaggle credentials. Public Kaggle
 datasets are accessed only when a built-in retraining dataset is selected.
 The first Deep-SAR SOS preparation downloads approximately 1.3 GB and then
