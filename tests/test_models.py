@@ -27,3 +27,18 @@ def test_hybrid_model_accepts_larger_training_tiles():
     with torch.inference_mode():
         output = model(sample)
     assert output.shape == (1, 1, 96, 96)
+
+
+@pytest.mark.parametrize("name", ["CNN", "DeepLabV3+", "Hybrid CNN-Transformer"])
+def test_compact_checkpoint_round_trip_preserves_predictions(name):
+    from models import get_model_for_checkpoint
+
+    image = torch.rand(2, 3, 73, 65)
+    original = get_model(name, profile="compact").eval()
+    state = original.state_dict()
+    restored = get_model_for_checkpoint(name, state).eval()
+    restored.load_state_dict(state, strict=True)
+    with torch.inference_mode():
+        prediction = restored(image)
+        assert prediction.shape == (2, 1, 73, 65)
+        torch.testing.assert_close(prediction, original(image))

@@ -36,7 +36,13 @@ The Streamlit application provides:
 
 Uploaded images are processed in memory. The application does not persist them to a database.
 
+To try the result, open **Detect Oil Spill → Examples** and choose the PALSAR satellite tile or a clean-water photograph. **Visual analysis** shows the oriented original and the model overlay side by side. The PNG export includes both panels, the checkpoint identity and the screening result. **Scan History** reopens the same report during the session.
+
 ## Model architectures
+
+The full-data research run uses compact variants of all three network families. Each has a 16 × 16 skip connection, an 8 × 8 context stage and a native-resolution pixel head that receives RGB values and local contrast. The CNN learns convolutional context, the DeepLabV3+ variant combines residual features with atrous convolutions at rates 1, 2 and 3, and the hybrid applies two-head self-attention across the 64 spatial tokens. All parameters were trained from scratch.
+
+The published baseline checkpoints use the original architectures below.
 
 | Model | Main characteristic | Trainable parameters |
 |---|---|---:|
@@ -45,7 +51,7 @@ Uploaded images are processed in memory. The application does not persist them t
 | Hybrid CNN–Transformer | CNN encoder–decoder with global attention at the bottleneck | 1,068,625 |
 
 All published checkpoints accept three-channel inputs and operate at their native
-64 × 64 resolution. Retraining is fixed to this resolution so the learned
+64 × 64 resolution. Inference and Training Studio use this resolution so the learned
 positional representation and deployment input remain identical.
 
 ## Data sources
@@ -55,9 +61,11 @@ The training code combines three oil-spill image sources and a separate clean-wa
 | Source | Modality | Role | Pinned inventory |
 |---|---|---|---:|
 | Deep-SAR Oil Spill (SOS), Kaggle version 1 | Sentinel-1/PALSAR SAR tiles | oil segmentation | 6,455 train / 1,615 test pairs |
-| `sanikakulk/oil-spill`, Kaggle version 1 | mixed aerial imagery | oil segmentation | 1,002 train / 110 test pairs |
+| `sanikakulk/oil-spill`, Kaggle version 1 | Sentinel-1 SAR | cyan oil class from five-class masks | 1,002 train / 110 test pairs |
 | `youssefahmedd03/oil-spill`, Kaggle version 1 | UAV imagery with polygon labels | oil segmentation | 9,374 train / 181 validation / 56 test pairs |
 | `puneet6060/intel-image-classification`, Kaggle version 2, sea class | RGB sea photographs | clean-water negatives | 2,274 train / 510 test images |
+
+The Sentinel-1 benchmark labels oil in cyan. Red identifies look-alikes, brown identifies ships, green identifies land and black identifies sea. Only cyan contributes positive oil pixels in the new experiment. The historical loader treated all nonblack classes as foreground, which changes the meaning of its reported scores. See the [MKLab dataset description](https://m4d.iti.gr/oil-spill-detection-dataset/).
 
 The UAV polygon annotations are rasterised into binary masks. Roboflow crop
 augmentations can retain valid polygon vertices just beyond an image edge, so
@@ -71,10 +79,7 @@ The loaders preserve official partitions and additionally isolate Roboflow sourc
 lineages: when augmented exports of one photograph occur in several splits, the
 test split takes priority, followed by validation and then training. In the pinned
 UAV version this removes 1,508 overlapping training exports, 24 overlapping
-validation exports and two duplicate test exports. The reported boat-and-slick
-photograph is disclosed as one development regression case, removed from the
-independent test set and represented by 60 augmented training views in the
-6,000-image profile. It must therefore never be quoted as independent evidence.
+validation exports and two duplicate test exports. The historical hybrid experiment trained on augmented views of a disclosed boat-and-slick development photograph. The new training and test partitions both exclude that lineage.
 
 Before constructing any loader, the built-in pipeline now checks the exact file
 count for each pinned source, requires a one-to-one image/label manifest, verifies
@@ -87,7 +92,7 @@ Synthetic negatives are supplementary controls, not a replacement for real field
 
 ## Training method
 
-Two training entry points are retained:
+The full-data experiment and the historical comparison use separate entry points.
 
 - `train_balanced.py` is the recommended experiment. It combines source-balanced oil imagery with real and synthetic clean-water negatives. Candidate checkpoints are selected with oil-validation IoU and clean-water validation statistics.
 - `train.py` is the architecture-comparison baseline. It trains one or more models on source-balanced oil datasets and writes a common `results/results.json` file.
@@ -114,7 +119,39 @@ The current pipeline includes:
 
 The test partition is used only after checkpoint selection. It must not be used to choose an epoch, tune a threshold or select hyperparameters.
 
-## Included experimental record
+## Full-data experiment
+
+The four pinned archives contain 21,577 examples before filtering. Every eligible training image was visited once per epoch for four epochs. No synthetic controls or repeated development photographs were added. All networks used the same splits, a fixed seed of 42, AdamW and a batch size of 32. The checkpoint rule considered validation overlap and high-confidence activations on clean validation photographs. A second validation pass chose the pixel threshold before test scoring.
+
+| Split | Deep-SAR | Five-class Sentinel-1 | UAV | Sea photographs | Total |
+|---|---:|---:|---:|---:|---:|
+| Train | 6,305 | 752 | 7,866 | 2,074 | 16,997 |
+| Validation | 150 | 250 | 141 | 200 | 741 |
+| Test | 1,615 | 110 | 53 | 510 | 2,288 |
+
+Pixel-level IoU measures mask overlap at 64 × 64 on the 1,778 held-out images from the three segmentation datasets. The 510 additional sea photographs test false alerts. The application also reports a separate scene-level experiment for the eight-view detector. Its alert cutoff is the lowest admissible value satisfying a target of at most 5% alerts on pooled negative validation scenes. Test labels for that experiment come from the original-resolution annotations, so a thin slick can count as a positive scene even when it disappears at model resolution.
+
+| Compact model | Mask IoU | Mask Dice | Pixel recall | Scene cutoff | Scene sensitivity | False alerts on negative scenes |
+|---|---:|---:|---:|---:|---:|---:|
+| CNN | 0.419 | 0.590 | 0.646 | 0.74 | 182 / 1,680 (10.8%) | 26 / 608 (4.3%) |
+| DeepLabV3+ | 0.541 | 0.702 | 0.805 | 0.63 | 1,101 / 1,680 (65.5%) | 22 / 608 (3.6%) |
+| Hybrid CNN–Transformer | 0.593 | 0.744 | 0.808 | 0.81 | 983 / 1,680 (58.5%) | 16 / 608 (2.6%) |
+
+The default eight-view detector is **DeepLabV3+**. Among the models meeting the validation false-alert target it recovered the largest proportion of positive validation scenes (189 / 479). On the held-out test data it recovered 68.9% of Deep-SAR scenes, 17.0% of five-class Sentinel-1 scenes and 47.2% of UAV scenes. An alert counts if it fires anywhere in a positive scene. Pixel IoU measures whether it found the correct region.
+
+The **compact hybrid** had the strongest pooled mask overlap in this run. Its Deep-SAR, five-class Sentinel-1 and UAV IoUs were 0.621, 0.032 and 0.377 respectively. The pooled figure weights pixels across all images, with 1,615 of the 1,778 segmentation images coming from Deep-SAR.
+
+The original CNN and hybrid scored 0.597 and 0.562 IoU when re-evaluated with the corrected labels and the same pixel-scoring procedure. The compact hybrid exceeded the original hybrid, while the compact CNN lost overlap relative to the original CNN. The historical pipeline used some official test images for validation, limiting the independence of the original-model comparison. The original DeepLabV3+ checkpoint could not be retrieved for this comparison.
+
+### Fine-tuning the published networks
+
+The original CNN and hybrid also received one pass over the full 16,997-image training split. Only their final pixel-classification layer was updated. Both adapted weights improved the prespecified validation selection score. Held-out mask IoU changed from **0.597 to 0.604** for the CNN and **0.562 to 0.596** for the hybrid. The adapted CNN traded recall for precision and marked at least one pixel on 18.6% of the 510 sea photographs, up from 16.9%. This pixel-level diagnostic uses a different rule than the eight-view scene alert.
+
+To inspect these experiments, choose **Published baseline → Retrain Models → Fine-tuning the original networks**. Both original weights remain available for comparison. To repeat the recorded training on the same split, run `python adapt_published.py --cpu-bf16` after the baseline evaluation. Reports identify the starting SHA, changed parameters, validation scores and per-source results. [Adaptation reports](results/adaptation)
+
+The split design supports within-source evaluation. Deep-SAR represents two spill regions. The UAV test contains 53 source lineages. The sea photographs are presumed negative, and the study has no independent positive set of handheld water-surface photos. The reports therefore do not establish geographic or handheld-camera generalization.
+
+## Historical experimental record
 
 The repository contains the metrics associated with the published checkpoints. The values below are read from `results/results.json` and describe that specific experiment; they are not estimates of performance on every sea, sensor or weather condition.
 
@@ -134,18 +171,27 @@ IoU and Dice describe segmentation overlap. Precision measures how much predicte
 
 For a stronger thesis evaluation, report confidence intervals and source-specific results, retain a geographically independent external test set, and document every training run with its seed and configuration.
 
+Reports and checkpoint hashes for the new experiments are in [results/full_data](results/full_data), with the two re-scored reference networks in [published_baselines.json](results/published_baselines.json).
+
 ## Repository structure
 
 ```text
 .
 ├── .streamlit/config.toml       # Community Cloud and visual theme settings
-├── app.py                       # Streamlit entry point
+├── app.py                       # Streamlit entry point and session workflows
+├── interface/                   # Workbench navigation, research pages and theme
+├── image_input.py               # Camera, RGB and high-bit-depth image preparation
+├── visual_report.py             # Aligned ROI overlays and lossless PNG reports
+├── model_store.py               # Local checkpoints and verified remote fallback
 ├── dataset.py                   # Download, parsing, augmentation and loaders
 ├── detection.py                 # TTA, ensemble, refinement and decision logic
 ├── models.py                    # Model definitions
 ├── retraining.py                # Safe archives, robust loss, calibration and candidates
 ├── train.py                     # Source-balanced comparison experiment
 ├── train_balanced.py            # Recommended oil/clean-water experiment
+├── adapt_published.py           # Refit the output layer of the original CNN and hybrid
+├── calibrate_screening.py       # Validation and test of whole-scene alerts
+├── evaluate_published.py        # Original checkpoints on corrected labels
 ├── requirements.txt             # Application runtime dependencies
 ├── requirements-common.txt      # Shared application/training dependencies
 ├── requirements-training.txt    # Additional training and test dependencies
@@ -186,7 +232,7 @@ streamlit run app.py
 
 Streamlit normally opens `http://localhost:8501`. No platform-specific start script or fixed port is required.
 
-The CNN and hybrid checkpoints are stored in the repository. DeepLabV3+ is downloaded on first use into a temporary cache and accepted only when its SHA-256 digest matches the value in `app.py`.
+The full-data research run bundles all three compact checkpoints. In the published baseline set, CNN and hybrid weights are local. The original DeepLabV3+ Google Drive download returned HTTP 404 during this study. If the original file is available, place it in `saved_models/DeepLabV3plus.pth`. The loader checks its SHA-256 against `model_store.py` before use.
 
 ## Deploy on Streamlit Community Cloud
 
@@ -218,7 +264,7 @@ Open **Retrain Models** in the sidebar and enter that key. Never commit the real
 value to the repository. For local development, set the environment variable
 `SPILLSCAN_TRAINING_ACCESS_KEY` instead.
 
-The Training Studio can use the complete balanced SAR, aerial, UAV and
+The Training Studio can use the complete SAR, UAV and
 clean-water corpus, the smaller Deep-SAR corpus, or a researcher-supplied ZIP.
 An uploaded archive must use this structure:
 
@@ -252,7 +298,17 @@ pip install -r requirements-training.txt
 
 Set Kaggle credentials in environment variables or use the standard Kaggle configuration file. Do not commit credentials to this repository.
 
-Recommended balanced experiment:
+To reproduce the compact experiment from the repository root, use the four pinned datasets and seed 42. The runner downloads the public archives on first use. For offline training, set `SPILLSCAN_DATA_ROOT` to an extracted mirror with subdirectories `sar`, `aerial` (the historical folder name for the five-class Sentinel-1 dataset), `uav` and `intel`.
+
+```bash
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 python train_balanced.py \
+  --profile compact --all-data --epochs 4 --batch-size 32 --workers 0 \
+  --synth-frac 0 --cnn-lr 0.002 --lr 0.002 --seed 42 --cpu-bf16 --force
+```
+
+The recorded run used CPU bfloat16. Omit `--cpu-bf16` on a CPU without support. CUDA runs use mixed precision by default. Per-architecture run reports include the selected epoch, operating threshold, split inventory, per-source metrics and verified checkpoint digest.
+
+For a budgeted experiment with the original architecture:
 
 ```bash
 python train_balanced.py --epochs 20 --max-train 6000 --batch-size 16
@@ -278,6 +334,8 @@ separation prevents an incomplete or unvalidated experiment from changing the
 deployed application. The command-line and in-app workflows share the same
 recall-aware loss and validation-threshold calibration utilities.
 
+To re-evaluate the original bundled CNN and hybrid, run `python evaluate_published.py`. It verifies their original checksums, recalibrates their pixel thresholds on the same validation split, and writes `results/published_baselines.json`. To reproduce the deployed full-data scene measurements, use the original pinned images and run `python calibrate_screening.py`. The output is `results/full_data/compact_screening.json`.
+
 ## Tests
 
 ```bash
@@ -285,7 +343,7 @@ pytest -q
 python -m compileall -q app.py dataset.py detection.py models.py retraining.py train.py train_balanced.py
 ```
 
-The regression suite checks model output shapes, higher-resolution hybrid input,
+The regression suite checks HTTP image delivery, PNG decoding and alignment, high-bit-depth TIFF handling, the corrected Sentinel-1 palette, scene threshold calibration, and model output shapes, higher-resolution hybrid input,
 source-balanced sampling, empty-source rejection, strict image/label pairing,
 malformed UAV annotations, secure dataset archive handling, corrupt and
 misaligned uploads, candidate training, threshold calibration, detailed tiled
@@ -312,6 +370,6 @@ The appropriate next research step is a geographically stratified external evalu
 @software{spillscan_2026,
   title  = {SpillScan: Multi-model oil-spill segmentation from SAR, aerial and UAV imagery},
   year   = {2026},
-  note   = {Research software, version 2.1.0}
+  note   = {Research software, version 2.2.0}
 }
 ```

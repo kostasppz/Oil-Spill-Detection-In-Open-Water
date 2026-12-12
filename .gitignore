@@ -22,7 +22,9 @@ venv/
 # Regenerable datasets and training artifacts
 data/
 saved_models/candidates/
+results/candidate_adaptation/
 results/retrain_progress.log
+results/compact_*.json
 
 # DeepLabV3+ weights are resolved from the verified remote artifact at runtime.
 saved_models/DeepLabV3plus.pth

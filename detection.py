@@ -340,12 +340,10 @@ def clean_mask(mask_bool, min_area_frac=0.004):
     if n == 0:
         return np.zeros_like(mask)
     min_area = max(8, int(min_area_frac * H * W))
-    sizes = ndimage.sum(np.ones_like(mask), labeled, range(1, n + 1))
-    keep = np.zeros_like(mask)
-    for idx, s in enumerate(sizes, start=1):
-        if s >= min_area:
-            keep |= labeled == idx
-    return keep
+    sizes = np.bincount(labeled.ravel())
+    keep = sizes >= min_area
+    keep[0] = False  # label zero is background
+    return keep[labeled]
 
 
 def _perimeter(mask):
@@ -368,16 +366,15 @@ def analyze_mask(mask_bool, prob_full, agreement=None):
 
     labeled, n = ndimage.label(mask)
     slicks = []
-    for i in range(1, n + 1):
-        m = labeled == i
+    for i, bounds in enumerate(ndimage.find_objects(labeled), start=1):
+        m = labeled[bounds] == i
         area = int(m.sum())
         ys, xs = np.where(m)
-        # Half-open box (x1/y1 exclusive) so even a 1px slick has a non-zero
-        # width/height when drawn as a rectangle.
-        x0, y0 = int(xs.min()), int(ys.min())
-        x1, y1 = int(xs.max()) + 1, int(ys.max()) + 1
-        cx, cy = float(xs.mean()), float(ys.mean())
-        conf = float(prob_full[m].mean())
+        y_slice, x_slice = bounds
+        x0, x1 = x_slice.start, x_slice.stop
+        y0, y1 = y_slice.start, y_slice.stop
+        cx, cy = float((xs + x0).mean()), float((ys + y0).mean())
+        conf = float(prob_full[bounds][m].mean())
         slicks.append({
             "area_px": area,
             "area_pct": 100.0 * area / total_px,
@@ -432,14 +429,8 @@ def analyze_mask(mask_bool, prob_full, agreement=None):
 # --------------------------------------------------------------------------- #
 # Honest 3-state decision layer                                               #
 # --------------------------------------------------------------------------- #
-# These weights are weak (test IoU ~0.45) and were trained only on
-# oil-containing imagery, so on clean water they emit an ambiguous ~0.5
-# everywhere instead of a confident 0. A single low `prob > threshold` cut
-# therefore paints almost the whole frame as "oil" (the 96%-on-clear-water bug).
-# To stay honest we DECLARE oil only when the model is decisively confident, and
-# otherwise ABSTAIN ("inconclusive") rather than crying wolf or falsely clearing
-# the water. Calibrated against real clean-water photos where probabilities top
-# out around 0.78, so the 0.80 high-confidence cutoff is a clean separator.
+# Default gates for checkpoints without a recorded scene operating point.
+# Compact checkpoints can supply a threshold selected on validation scenes.
 HICONF_CUTOFF = 0.80              # prob >= this = decisive, model-native signal.
 CANDIDATE_FLOOR = 0.60           # never build a candidate mask below this prob.
 MIN_CONFIRMED_COVERAGE = 0.005   # >=0.5% of frame at high confidence to confirm.
@@ -551,9 +542,8 @@ def decide_detection(
         mask = clean_mask(prob_full >= confirmed_threshold)
         if not mask.any():
             mask = _upscale_mask(hiconf_mask, prob_full.shape)
-        reason = (f"Decisive high-confidence oil signature "
-                  f"(\u2265{hiconf_cutoff:.0%} probability over "
-                  f"{hiconf_cov * 100:.1f}% of the frame).")
+        reason = (f"The model marked {hiconf_cov * 100:.1f}% of the frame "
+                  f"at or above its screening threshold of {hiconf_cutoff:.2f}.")
     elif ensemble_agreement is not None:
         status = INCONCLUSIVE
         mask = candidate_mask

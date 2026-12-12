@@ -220,3 +220,24 @@ def test_quality_gate_fails_closed_on_weak_independent_test():
     validation = {"iou": 0.45, "recall": 0.80}
     weak_test = {"iou": 0.12, "recall": 0.70}
     assert rt.candidate_quality_gate(validation, weak_test)["passed"] is False
+
+
+def test_saturated_half_precision_predictions_have_finite_loss():
+    prediction = torch.tensor([[[[0.0, 1.0]]]], dtype=torch.float16, requires_grad=True)
+    target = torch.tensor([[[[0.0, 1.0]]]])
+    loss = rt.robust_segmentation_loss(prediction, target)
+    loss.backward()
+    assert torch.isfinite(loss)
+    assert torch.isfinite(prediction.grad).all()
+
+
+def test_five_step_uploaded_run_has_valid_learning_rate_schedule():
+    images = torch.rand(5, 3, 8, 8)
+    masks = (images[:, :1] > 0.6).float()
+    loader = DataLoader(TensorDataset(images, masks), batch_size=1)
+    result = rt.train_candidate(
+        _TinySegmenter(), loader, loader,
+        rt.TrainingConfig(model_name="tiny", epochs=1, use_amp=False),
+        device=torch.device("cpu"),
+    )
+    assert result["epochs_completed"] == 1

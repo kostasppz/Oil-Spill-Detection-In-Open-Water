@@ -1,0 +1,229 @@
+{
+  "model": "CNN",
+  "profile": "original",
+  "adaptation": "final_conv",
+  "initial_commit": "a39ff2a3ec99efebfe47730dc69ef72287523f1d",
+  "initial_checkpoint_sha256": "da00e4103b3082f7a4e24f2d7685908e18d8824053ca144326e2f2205745d82c",
+  "checkpoint_sha256": "ed1d3db4749a57d98cce41a1d4938236d0792d390b88078be59827deba3fc314",
+  "checkpoint_reload_verified": true,
+  "protocol": "validation-selected-source-holdouts-v4",
+  "limitation": "The historical pipeline used samples from the Deep-SAR and Intel official test splits for validation. These measurements use the same test images and scoring rules as the new experiment. Prior exposure limits their interpretation as independent evidence for the historical models.",
+  "epochs": 1,
+  "batch_size": 32,
+  "seed": 42,
+  "target_size": 64,
+  "optimizer": "AdamW",
+  "learning_rate": 0.001,
+  "weight_decay": 0.0001,
+  "clean_penalty": 0.5,
+  "grad_clip": 1.0,
+  "cpu_bf16": true,
+  "training_seconds": 148.39933742099993,
+  "training_data": {
+    "max_train": null,
+    "n_oil": 14923,
+    "training_samples": 16997,
+    "full_corpus": true,
+    "oil_train_sources": {
+      "deep_sar": 6305,
+      "kaggle": 752,
+      "uav": 7866
+    },
+    "deep_sar_source": "bitsandlayers/sar-oil-spill-segmentation-dataset-sos/versions/1",
+    "aerial_source": "sanikakulk/oil-spill/versions/1",
+    "uav_source": "youssefahmedd03/oil-spill/versions/1",
+    "clean_water_source": "puneet6060/intel-image-classification/versions/2",
+    "deep_sar_domains": {
+      "palsar_train": 3101,
+      "sentinel_train": 3354,
+      "palsar_holdout": 776,
+      "sentinel_holdout": 839
+    },
+    "n_real_neg": 2074,
+    "n_synth_neg": 0,
+    "development_training_views": 0,
+    "development_cases": 1,
+    "uav_lineage_isolation": {
+      "train": 1508,
+      "validation": 40,
+      "test_duplicates": 2
+    },
+    "neg_frac": 0.12202153321174325,
+    "synth_frac": 0,
+    "test_source_counts": {
+      "deep_sar": 1615,
+      "aerial": 110,
+      "uav": 53,
+      "clean_water": 510
+    },
+    "oil_val": 541,
+    "oil_val_sources": {
+      "deep_sar": 150,
+      "uav": 141,
+      "kaggle": 250
+    },
+    "clean_val": 200,
+    "oil_test": 1778,
+    "clean_train_available": 2274,
+    "clean_holdout_available": 510,
+    "preflight": {
+      "status": "passed",
+      "selected": {
+        "train": {
+          "samples": 16997,
+          "positive_masks": 14487,
+          "clean_masks": 2510
+        },
+        "oil_validation": {
+          "samples": 541,
+          "positive_masks": 473,
+          "clean_masks": 68
+        },
+        "clean_validation": {
+          "samples": 200,
+          "positive_masks": 0,
+          "clean_masks": 200
+        },
+        "oil_test": {
+          "samples": 1778,
+          "positive_masks": 1678,
+          "clean_masks": 100
+        }
+      },
+      "aerial_train": {
+        "pairs": 1002,
+        "positive_masks": 780,
+        "clean_masks": 222
+      },
+      "aerial_test": {
+        "pairs": 110,
+        "positive_masks": 88,
+        "clean_masks": 22
+      },
+      "uav_train": {
+        "pairs": 9374,
+        "positive_masks": 9285,
+        "clean_masks": 89,
+        "polygons": 43488,
+        "boundary_clipped_polygons": 1446
+      },
+      "uav_validation": {
+        "pairs": 181,
+        "positive_masks": 181,
+        "clean_masks": 0,
+        "polygons": 419,
+        "boundary_clipped_polygons": 80
+      },
+      "uav_test": {
+        "pairs": 56,
+        "positive_masks": 56,
+        "clean_masks": 0,
+        "polygons": 210,
+        "boundary_clipped_polygons": 30
+      },
+      "clean_train": {
+        "images": 2274,
+        "mask_policy": "all-zero"
+      },
+      "clean_holdout": {
+        "images": 510,
+        "mask_policy": "all-zero"
+      }
+    }
+  },
+  "changed_state_keys": [
+    "final_conv.weight",
+    "final_conv.bias"
+  ],
+  "images_seen": 16997,
+  "mean_loss": 0.6888968561750065,
+  "trainable_parameters": 33,
+  "baseline_validation_score": 0.5741242138146115,
+  "calibrated_validation": {
+    "accuracy": 0.8780779510374205,
+    "iou": 0.4675608517299103,
+    "dice": 0.6371945002195523,
+    "precision": 0.5656349923324046,
+    "recall": 0.7294826754064339,
+    "specificity": 0.9036387247646166,
+    "f1_score": 0.6371944510197556,
+    "f2_score": 0.6895350782945676,
+    "clean_image_fpr": 0.3358208955223881,
+    "selection_score": 0.5747445689396956,
+    "threshold": 0.5
+  },
+  "best_threshold": 0.5,
+  "preferred_on_validation": "adapted",
+  "test_metrics": {
+    "accuracy": 0.8662460893560061,
+    "iou": 0.6040847929863249,
+    "dice": 0.7531831180341784,
+    "precision": 0.6988507163156388,
+    "recall": 0.8166758796979143,
+    "specificity": 0.8827599828805642,
+    "f1_score": 0.7531830683363797,
+    "f2_score": 0.7900360817439991,
+    "clean_image_fpr": 0.35,
+    "selection_score": 0.6760550251035621,
+    "threshold": 0.5,
+    "images": 1778
+  },
+  "test_by_source": {
+    "deep_sar": {
+      "images": 1615,
+      "accuracy": 0.8688310274767671,
+      "iou": 0.6203965832157312,
+      "dice": 0.7657342525180266,
+      "precision": 0.7175362591634225,
+      "recall": 0.8208735689137916,
+      "specificity": 0.8857820327995325,
+      "f1_score": 0.7657342027436099,
+      "f2_score": 0.7978915807119598,
+      "clean_image_fpr": 0.21794871794871795,
+      "selection_score": 0.7067680371647438,
+      "threshold": 0.5
+    },
+    "aerial": {
+      "images": 110,
+      "accuracy": 0.910253906249798,
+      "iou": 0.06443626940592666,
+      "dice": 0.12107116463043718,
+      "precision": 0.0675315227932407,
+      "recall": 0.5843474611711216,
+      "specificity": 0.913738184004066,
+      "f1_score": 0.12107114605753262,
+      "f2_score": 0.2309133452213176,
+      "clean_image_fpr": 0.8181818181818182,
+      "selection_score": 0.14031053280315173,
+      "threshold": 0.5
+    },
+    "uav": {
+      "images": 53,
+      "accuracy": 0.696141656839302,
+      "iou": 0.4977959481986937,
+      "dice": 0.6647046265512495,
+      "precision": 0.5990489976906594,
+      "recall": 0.7465234169835973,
+      "specificity": 0.6620669951038115,
+      "f1_score": 0.6647045771515208,
+      "f2_score": 0.7114922340259018,
+      "clean_image_fpr": null,
+      "selection_score": 0.5972303052739842,
+      "threshold": 0.5
+    },
+    "clean_water": {
+      "images": 510,
+      "accuracy": 0.9746553308823064,
+      "iou": 0.0,
+      "dice": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "specificity": 0.9746553308823064,
+      "f1_score": 0.0,
+      "f2_score": 0.0,
+      "clean_image_fpr": 0.18627450980392157,
+      "selection_score": 0.12205882352941176,
+      "threshold": 0.5
+    }
+  }
+}

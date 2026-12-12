@@ -32,7 +32,7 @@ jobs:
           python -m pip install -r requirements.txt pytest==9.0.2
 
       - name: Check Python syntax
-        run: python -m compileall -q app.py dataset.py detection.py models.py retraining.py train.py train_balanced.py tests
+        run: python -m compileall -q *.py interface tests
 
       - name: Run test suite
         run: python -m pytest -q

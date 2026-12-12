@@ -9,6 +9,8 @@ import torch
 from torch.utils.data import Dataset, DataLoader, ConcatDataset, Subset, random_split
 from PIL import Image, ImageDraw
 
+from image_input import to_display_rgb
+
 try:
     import kagglehub
     HAS_KAGGLEHUB = True
@@ -134,6 +136,21 @@ def _sample_indices(length, maximum=12):
     }
 
 
+def _oil_mask(mask, *, sentinel_palette=False):
+    """Decode benchmark labels before computing inventories or resizing."""
+    if sentinel_palette:
+        # MKLab's Sentinel-1 benchmark encodes oil in cyan. Red look-alikes,
+        # brown ships and green land are hard negatives (m4d.iti.gr).
+        rgb = np.asarray(mask.convert("RGB"))
+        oil = (rgb[..., 0] == 0) & (rgb[..., 1] == 255) & (rgb[..., 2] == 255)
+        return Image.fromarray(oil)
+    gray = mask.convert("L")
+    # SOS contains anti-aliased grayscale boundaries. Legacy binary masks
+    # may use either 0/1 or 0/255.
+    cutoff = 1 if gray.getextrema()[1] <= 1 else 128
+    return gray.point(lambda intensity: 255 if intensity >= cutoff else 0)
+
+
 @lru_cache(maxsize=64)
 def _raster_manifest(
     image_dir,
@@ -142,6 +159,7 @@ def _raster_manifest(
     label_suffixes,
     source,
     expected_count=None,
+    sentinel_palette=False,
 ):
     """Validate raster pairs and return their positive/clean-mask inventory."""
     pairs = _paired_manifest(
@@ -170,8 +188,7 @@ def _raster_manifest(
                     image.verify()
             with Image.open(mask_path) as mask:
                 mask_size = mask.size
-                grayscale = mask.convert("L")
-                extrema = grayscale.getextrema()
+                extrema = _oil_mask(mask, sentinel_palette=sentinel_palette).getextrema()
         except (OSError, SyntaxError, ValueError) as exc:
             raise DatasetValidationError(
                 f"{source}: unreadable image/mask pair {Path(image_path).name}: {exc}"
@@ -466,6 +483,17 @@ def _resolve_deep_sar_root(download_path):
     )
 
 
+def _local_source(name):
+    """Resolve an optional offline mirror with the same versioned layouts."""
+    root = os.getenv("SPILLSCAN_DATA_ROOT")
+    if not root:
+        return None
+    source = Path(root) / name
+    if not source.is_dir():
+        raise DatasetValidationError(f"Dataset directory is missing: {source}")
+    return str(source)
+
+
 def download_dataset(data_dir="data"):
     """Return a stable local root for the Deep-SAR SOS corpus.
 
@@ -474,6 +502,9 @@ def download_dataset(data_dir="data"):
     version instead of the former Google Drive file, whose permissions and
     quota could change independently of the application.
     """
+    local = _local_source("sar")
+    if local:
+        return _resolve_deep_sar_root(local)
     if _has_legacy_deep_sar_layout(data_dir):
         return os.path.abspath(data_dir)
     if not HAS_KAGGLEHUB:
@@ -493,13 +524,16 @@ def download_dataset(data_dir="data"):
 
 
 def download_kaggle_dataset():
+    local = _local_source("aerial")
+    if local:
+        return os.path.join(local, "oil-spill")
     if not HAS_KAGGLEHUB:
         raise ImportError("kagglehub is not installed. Run: pip install kagglehub")
     try:
         path = kagglehub.dataset_download(AERIAL_DATASET)
     except Exception as exc:
         raise RuntimeError(
-            "The pinned aerial oil-spill dataset could not be downloaded from "
+            "The pinned MKLab Sentinel-1 oil-spill dataset could not be downloaded from "
             "Kaggle. Check network access and temporary storage, then retry."
         ) from exc
     root = os.path.join(path, "oil-spill")
@@ -511,8 +545,8 @@ def download_kaggle_dataset():
 class KaggleOilSpillDataset(Dataset):
     """Kaggle sanikakulk/oil-spill dataset.
 
-    Images are .jpg; labels are RGB .png masks where any non-zero pixel
-    indicates oil (binary segmentation).
+    The mirror of the MKLab Sentinel-1 benchmark uses RGB annotations.
+    Only cyan denotes oil in the publisher's five-class legend.
     """
 
     def __init__(
@@ -521,7 +555,7 @@ class KaggleOilSpillDataset(Dataset):
         label_dir,
         target_size=64,
         *,
-        source_name="Aerial oil-spill",
+        source_name="MKLab Sentinel-1",
         expected_count=None,
     ):
         self.image_dir = image_dir
@@ -534,6 +568,7 @@ class KaggleOilSpillDataset(Dataset):
             (".png",),
             source_name,
             expected_count,
+            sentinel_palette=True,
         )
         self.pairs = pairs
         self.image_paths = [image_path for image_path, _ in pairs]
@@ -550,11 +585,11 @@ class KaggleOilSpillDataset(Dataset):
     def __getitem__(self, idx):
         image_path, label_path = self.pairs[idx]
         with Image.open(image_path) as source_image:
-            image = source_image.convert("RGB").resize(
+            image = to_display_rgb(source_image).resize(
                 (self.target_size, self.target_size), Image.Resampling.BILINEAR
             )
         with Image.open(label_path) as source_mask:
-            mask = source_mask.convert("L").resize(
+            mask = _oil_mask(source_mask, sentinel_palette=True).resize(
                 (self.target_size, self.target_size), Image.Resampling.NEAREST
             )
 
@@ -567,6 +602,9 @@ class KaggleOilSpillDataset(Dataset):
 
 
 def download_uav_dataset():
+    local = _local_source("uav")
+    if local:
+        return local
     if not HAS_KAGGLEHUB:
         raise ImportError("kagglehub is not installed. Run: pip install kagglehub")
     try:
@@ -639,7 +677,7 @@ class UAVOilSpillDataset(Dataset):
     def __getitem__(self, idx):
         image_path, label_path = self.pairs[idx]
         with Image.open(image_path) as source_image:
-            image = source_image.convert("RGB").resize(
+            image = to_display_rgb(source_image).resize(
                 (self.target_size, self.target_size), Image.Resampling.BILINEAR
             )
         mask = self._polygons_to_mask(label_path, self.target_size)
@@ -690,11 +728,11 @@ class OilSpillDataset(Dataset):
     def __getitem__(self, idx):
         image_path, mask_path = self.pairs[idx]
         with Image.open(image_path) as source_image:
-            image = source_image.convert("RGB").resize(
+            image = to_display_rgb(source_image).resize(
                 (self.target_size, self.target_size), Image.Resampling.BILINEAR
             )
         with Image.open(mask_path) as source_mask:
-            mask = source_mask.convert("L").resize(
+            mask = _oil_mask(source_mask).resize(
                 (self.target_size, self.target_size), Image.Resampling.NEAREST
             )
         
@@ -926,7 +964,7 @@ def _source_balanced_subset(datasets, total, seed, source_names=None):
     """Sample an approximately equal number of items from each source.
 
     A plain random subset of a concatenated corpus lets the largest dataset
-    dominate. Equal source quotas preserve SAR, aerial and UAV representation,
+    dominate. Equal source quotas preserve Deep-SAR, MKLab and UAV representation,
     while unused quota is redistributed when a source is too small.
     """
     if not datasets:
@@ -1007,7 +1045,7 @@ def _make_loader(dataset, batch_size, shuffle, num_workers=0):
 def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
                               max_train=2000, max_val=500, num_workers=0,
                               seed=42):
-    """Build source-balanced loaders from the SAR, aerial and UAV datasets."""
+    """Build source-balanced loaders from the Deep-SAR, MKLab and UAV datasets."""
     deep_sar_train, deep_sar_holdout, deep_sar_counts = _deep_sar_datasets(
         data_dir=data_dir, target_size=target_size
     )
@@ -1018,14 +1056,14 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
         os.path.join(kaggle_root, "train", "images"),
         os.path.join(kaggle_root, "train", "labels"),
         target_size=target_size,
-        source_name="Aerial oil-spill train",
+        source_name="MKLab Sentinel-1 train",
         expected_count=AERIAL_EXPECTED_COUNTS["train"],
     )
     kg_test = KaggleOilSpillDataset(
         os.path.join(kaggle_root, "test", "images"),
         os.path.join(kaggle_root, "test", "labels"),
         target_size=target_size,
-        source_name="Aerial oil-spill test",
+        source_name="MKLab Sentinel-1 test",
         expected_count=AERIAL_EXPECTED_COUNTS["test"],
     )
     uav_train = UAVOilSpillDataset(
@@ -1050,17 +1088,18 @@ def get_combined_data_loaders(data_dir="data", batch_size=16, target_size=64,
         expected_count=UAV_EXPECTED_COUNTS["test"],
     )
 
+    partitions = _uav_lineage_partitions(uav_train, uav_valid, uav_test)
     train_base, train_counts = _source_balanced_subset(
-        [deep_sar_train, kg_train, uav_train], max_train, seed,
-        source_names=("Deep-SAR", "aerial", "UAV"),
+        [deep_sar_train, kg_train, partitions["train"]], max_train, seed,
+        source_names=("Deep-SAR", "MKLab Sentinel-1", "UAV"),
     )
     val_dataset, val_counts = _source_balanced_subset(
-        [deep_sar_holdout, uav_valid], max_val, seed + 10,
+        [deep_sar_holdout, partitions["validation"]], max_val, seed + 10,
         source_names=("Deep-SAR holdout", "UAV validation"),
     )
     test_dataset, test_counts = _source_balanced_subset(
-        [kg_test, uav_test], 200, seed + 20,
-        source_names=("aerial test", "UAV test"),
+        [kg_test, partitions["test"]], 200, seed + 20,
+        source_names=("MKLab Sentinel-1 test", "UAV test"),
     )
     train_dataset = _AugmentWrapper(train_base)
 
@@ -1117,6 +1156,9 @@ def download_clean_water_dataset():
     users actually upload. Returns the dataset root; the sea images live under
     seg_train/seg_train/sea and seg_test/seg_test/sea.
     """
+    local = _local_source("intel")
+    if local:
+        return local
     if not HAS_KAGGLEHUB:
         raise ImportError("kagglehub is not installed. Run: pip install kagglehub")
     try:
@@ -1161,7 +1203,7 @@ class CleanWaterDataset(Dataset):
 
     def __getitem__(self, idx):
         with Image.open(self.image_paths[idx]) as source_image:
-            image = source_image.convert("RGB").resize(
+            image = to_display_rgb(source_image).resize(
                 (self.target_size, self.target_size), Image.Resampling.BILINEAR
             )
         arr = np.array(image, dtype=np.float32) / 255.0
@@ -1301,18 +1343,18 @@ def _uav_lineage_partitions(train, validation, test):
             continue
         test_indices.append(index)
         test_lineages.add(lineage)
+    reserved_lineages = test_lineages | development_lineages
     validation_indices, validation_lineages = [], set()
     for index, path in enumerate(validation.image_paths):
         lineage = _roboflow_lineage(path)
-        if lineage in test_lineages or lineage in development_lineages:
+        if lineage in reserved_lineages or lineage in validation_lineages:
             continue
         validation_indices.append(index)
         validation_lineages.add(lineage)
+    reserved_lineages.update(validation_lineages)
     train_indices = [
         index for index, path in enumerate(train.image_paths)
-        if _roboflow_lineage(path) not in (
-            test_lineages | development_lineages | validation_lineages
-        )
+        if _roboflow_lineage(path) not in reserved_lineages
     ]
     if not all((train_indices, validation_indices, test_indices, development)):
         raise DatasetValidationError(
@@ -1349,22 +1391,14 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
                               max_clean_val=200, max_oil_test=200,
                               oil_val_per_source=150, kg_val_holdout=250,
                               seed=42, num_workers=0):
-    """Class-balanced loaders that fix clean-water false positives.
+    """Build the four-source segmentation corpus with independent test sets.
 
-    Unlike get_combined_data_loaders (which random-splits a 97.8%-oil corpus and
-    keeps only ~2% negatives), this forces the training mix to contain
-    `neg_frac` clean-water NEGATIVES (real Intel 'sea' photos + a `synth_frac`
-    share of procedural synthetics), so the model learns what is NOT oil.
-
-    Returns a dict of loaders:
-      train     : balanced oil + clean mix (geometric-augmented)
-      oil_val   : oil-only val, for IoU / recall during checkpoint selection
-      clean_val : real clean-water holdout, for native false-positive rate
-      oil_test  : held-out oil test, for final IoU guard
-    plus `info` describing the realized mix.
+    A sample budget uses a source-balanced subset. With max_train=None every
+    eligible real training record is used once, plus optional synthetic clean
+    controls. In full mode the real data determines the oil-to-clean ratio.
     """
-    max_train = int(max_train)
-    if max_train < 6:
+    full_corpus = max_train is None
+    if not full_corpus and int(max_train) < 6:
         raise DatasetValidationError(
             "Balanced training requires at least 6 requested training images."
         )
@@ -1390,14 +1424,14 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
         os.path.join(kaggle_root, "train", "images"),
         os.path.join(kaggle_root, "train", "labels"),
         target_size=target_size,
-        source_name="Aerial oil-spill train",
+        source_name="MKLab Sentinel-1 train",
         expected_count=AERIAL_EXPECTED_COUNTS["train"],
     )
     kg_test = KaggleOilSpillDataset(
         os.path.join(kaggle_root, "test", "images"),
         os.path.join(kaggle_root, "test", "labels"),
         target_size=target_size,
-        source_name="Aerial oil-spill test",
+        source_name="MKLab Sentinel-1 test",
         expected_count=AERIAL_EXPECTED_COUNTS["test"],
     )
     uav_train = UAVOilSpillDataset(
@@ -1440,34 +1474,40 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
         expected_count=CLEAN_WATER_EXPECTED_COUNTS["test"],
     )
 
-    # Carve a Kaggle validation slice OUT of kg_train so the selection signal
-    # sees all three oil sources (Deep-SAR/Kaggle/UAV); kg_test stays a clean,
-    # fully-independent final test set.
+    # Reserve validation from official training pools. The original source
+    # test partitions stay intact except for disclosed/duplicate UAV lineages.
     kg_val_slice, kg_train_pool = _split_holdout(kg_train, kg_val_holdout, seed + 7)
-
-    n_neg = int(round(max_train * neg_frac))
-    n_oil = max_train - n_neg
-    n_synth = int(round(n_neg * synth_frac))
-    n_real = n_neg - n_synth
-    if n_oil < 3 or n_real < 1:
-        raise DatasetValidationError(
-            "The requested mix must retain all three oil sources and at least "
-            "one real clean-water example."
+    sar_val_slice, sar_train_pool = _split_holdout(
+        deep_sar_train, oil_val_per_source, seed + 2
+    )
+    clean_val_sub, clean_train_pool = _split_holdout(
+        clean_train_full, max_clean_val, seed + 3
+    )
+    training_sources = [sar_train_pool, kg_train_pool, uav_train_pool]
+    if full_corpus:
+        oil_source_counts = [len(source) for source in training_sources]
+        oil_sub = ConcatDataset(training_sources)
+        real_sub = clean_train_pool
+        n_synth = round(len(real_sub) * synth_frac / (1.0 - synth_frac))
+    else:
+        n_neg = round(max_train * neg_frac)
+        n_oil = max_train - n_neg
+        n_synth = round(n_neg * synth_frac)
+        n_real = n_neg - n_synth
+        if n_oil < 3 or n_real < 1:
+            raise DatasetValidationError(
+                "The requested mix must retain all three oil sources and at least "
+                "one real clean-water example."
+            )
+        oil_sub, oil_source_counts = _source_balanced_subset(
+            training_sources, n_oil, seed,
+            source_names=("Deep-SAR", "MKLab Sentinel-1", "UAV"),
         )
+        real_sub = _sample_exact(clean_train_pool, n_real, seed + 1)
 
-    n_development = min(64, max(0, n_oil - 3), max(1, max_train // 100))
-    oil_sub, oil_source_counts = _source_balanced_subset(
-        [deep_sar_train, kg_train_pool, uav_train_pool], n_oil - n_development, seed,
-        source_names=("Deep-SAR", "aerial", "UAV"),
-    )
-    development_train = _sample_exact(uav_development, n_development, seed + 8)
-    real_sub = _sample_exact(clean_train_full, n_real, seed + 1)
     synth_sub = SyntheticCleanWaterDataset(n_synth, target_size, seed=seed + 1000)
-
-    train_full = _AugmentWrapper(
-        ConcatDataset([oil_sub, development_train, real_sub, synth_sub])
-    )
-    if len(train_full) != max_train:
+    train_full = _AugmentWrapper(ConcatDataset([oil_sub, real_sub, synth_sub]))
+    if not full_corpus and len(train_full) != max_train:
         raise DatasetValidationError(
             f"Training mix construction produced {len(train_full):,} items instead "
             f"of the requested {max_train:,}."
@@ -1476,19 +1516,29 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
         train_full, batch_size, shuffle=True, num_workers=num_workers
     )
 
-    # Source-stratified oil validation: equal cap per source so no single
-    # distribution dominates the checkpoint-selection IoU.
-    deep_sar_val_s = _subset(
-        deep_sar_holdout, oil_val_per_source, seed + 2
-    )
-    uav_val_s = _subset(uav_valid_pool, oil_val_per_source, seed + 5)
-    kg_val_s = _subset(kg_val_slice, oil_val_per_source, seed + 6)
+    deep_sar_val_s = sar_val_slice
+    if full_corpus:
+        uav_val_s, kg_val_s = uav_valid_pool, kg_val_slice
+    else:
+        uav_val_s = _subset(uav_valid_pool, oil_val_per_source, seed + 5)
+        kg_val_s = _subset(kg_val_slice, oil_val_per_source, seed + 6)
     oil_val_sub = ConcatDataset([deep_sar_val_s, uav_val_s, kg_val_s])
 
-    clean_val_sub = _subset(clean_holdout, max_clean_val, seed + 3)
-    oil_test_sub = _subset(
-        ConcatDataset([kg_test, uav_test_pool]), max_oil_test, seed + 4
-    )
+    validation_sources = {
+        "deep_sar": deep_sar_val_s,
+        "aerial": kg_val_s,
+        "uav": uav_val_s,
+        "clean_water": clean_val_sub,
+    }
+    test_sources = {
+        "deep_sar": deep_sar_holdout,
+        "aerial": kg_test,
+        "uav": uav_test_pool,
+        "clean_water": clean_holdout,
+    }
+    oil_test_sub = ConcatDataset([deep_sar_holdout, kg_test, uav_test_pool])
+    if not full_corpus:
+        oil_test_sub = _subset(oil_test_sub, max_oil_test, seed + 4)
     selected_audit = {
         "train": _require_mask_inventory(
             train_full,
@@ -1518,6 +1568,14 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
         "oil_test": _make_loader(
             oil_test_sub, batch_size, shuffle=False, num_workers=num_workers
         ),
+        "val_by_source": {
+            name: _make_loader(source, batch_size, shuffle=False, num_workers=num_workers)
+            for name, source in validation_sources.items()
+        },
+        "test_by_source": {
+            name: _make_loader(source, batch_size, shuffle=False, num_workers=num_workers)
+            for name, source in test_sources.items()
+        },
         "development_cases": _make_loader(
             uav_development, batch_size, shuffle=False, num_workers=num_workers
         ),
@@ -1528,7 +1586,8 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
             uav_test_pool, batch_size, shuffle=False, num_workers=num_workers
         ),
         "info": {
-            "max_train": max_train, "n_oil": n_oil,
+            "max_train": max_train, "n_oil": len(oil_sub),
+            "training_samples": len(train_full), "full_corpus": full_corpus,
             "oil_train_sources": dict(
                 zip(("deep_sar", "kaggle", "uav"), oil_source_counts)
             ),
@@ -1538,10 +1597,12 @@ def get_balanced_data_loaders(data_dir="data", batch_size=16, target_size=64,
             "clean_water_source": CLEAN_WATER_DATASET,
             "deep_sar_domains": deep_sar_counts,
             "n_real_neg": len(real_sub), "n_synth_neg": len(synth_sub),
-            "development_training_views": n_development,
+            "development_training_views": 0,
             "development_cases": len(uav_development),
             "uav_lineage_isolation": uav_partitions["removed"],
-            "neg_frac": neg_frac, "synth_frac": synth_frac,
+            "neg_frac": (len(real_sub) + n_synth) / len(train_full),
+            "synth_frac": synth_frac,
+            "test_source_counts": {name: len(source) for name, source in test_sources.items()},
             "oil_val": len(oil_val_sub),
             "oil_val_sources": {
                 "deep_sar": len(deep_sar_val_s),

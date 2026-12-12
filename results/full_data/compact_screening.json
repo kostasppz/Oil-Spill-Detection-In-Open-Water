@@ -1,0 +1,383 @@
+{
+  "protocol": "full-data-native-scene-screening-v1",
+  "seed": 42,
+  "mode": "Single model, 8-view D4 average, CPU float32, 64x64 app input",
+  "clean_validation_target": 0.05,
+  "selection": "Lowest 0.01 confirmation threshold from the pixel threshold through 0.95 with at most 5% confirmed alerts among all validation negatives pooled. If the target cannot be reached, record 0.95 and flag the failure.",
+  "labels": "An image is positive if its original-resolution label contains oil, regardless of the number of oil pixels after resampling. Intel sea images are presumed negative. Scene sensitivity counts any confirmed alert in a positive scene, even if the localization differs from the reference.",
+  "outcome": "Confirmed oil is an alert. Inconclusive and no signature are both counted as unconfirmed. Single-model confirmation uses only the native probability map; display refinement does not affect the alert.",
+  "models": {
+    "CNN": {
+      "checkpoint_sha256": "a391c9ac22d3dced64d8736bfa6717cbe4f5e52aaa1e8883ed14c475277b1556",
+      "pixel_threshold": 0.5,
+      "confirmation_threshold": 0.74,
+      "validation_target_met": true,
+      "validation": {
+        "pooled": {
+          "scenes": 741,
+          "positive_scenes": 479,
+          "negative_scenes": 262,
+          "true_alerts": 60,
+          "missed_positive_scenes": 419,
+          "false_alerts": 11,
+          "correct_negative_scenes": 251,
+          "sensitivity": 0.12526096033402923,
+          "false_alert_rate": 0.04198473282442748
+        },
+        "by_source": {
+          "deep_sar": {
+            "scenes": 150,
+            "positive_scenes": 146,
+            "negative_scenes": 4,
+            "true_alerts": 8,
+            "missed_positive_scenes": 138,
+            "false_alerts": 0,
+            "correct_negative_scenes": 4,
+            "sensitivity": 0.0547945205479452,
+            "false_alert_rate": 0.0
+          },
+          "aerial": {
+            "scenes": 250,
+            "positive_scenes": 192,
+            "negative_scenes": 58,
+            "true_alerts": 6,
+            "missed_positive_scenes": 186,
+            "false_alerts": 2,
+            "correct_negative_scenes": 56,
+            "sensitivity": 0.03125,
+            "false_alert_rate": 0.034482758620689655
+          },
+          "uav": {
+            "scenes": 141,
+            "positive_scenes": 141,
+            "negative_scenes": 0,
+            "true_alerts": 46,
+            "missed_positive_scenes": 95,
+            "false_alerts": 0,
+            "correct_negative_scenes": 0,
+            "sensitivity": 0.3262411347517731,
+            "false_alert_rate": null
+          },
+          "clean_water": {
+            "scenes": 200,
+            "positive_scenes": 0,
+            "negative_scenes": 200,
+            "true_alerts": 0,
+            "missed_positive_scenes": 0,
+            "false_alerts": 9,
+            "correct_negative_scenes": 191,
+            "sensitivity": null,
+            "false_alert_rate": 0.045
+          }
+        }
+      },
+      "test": {
+        "pooled": {
+          "scenes": 2288,
+          "positive_scenes": 1680,
+          "negative_scenes": 608,
+          "true_alerts": 182,
+          "missed_positive_scenes": 1498,
+          "false_alerts": 26,
+          "correct_negative_scenes": 582,
+          "sensitivity": 0.10833333333333334,
+          "false_alert_rate": 0.04276315789473684
+        },
+        "by_source": {
+          "deep_sar": {
+            "scenes": 1615,
+            "positive_scenes": 1539,
+            "negative_scenes": 76,
+            "true_alerts": 163,
+            "missed_positive_scenes": 1376,
+            "false_alerts": 0,
+            "correct_negative_scenes": 76,
+            "sensitivity": 0.10591293047433398,
+            "false_alert_rate": 0.0
+          },
+          "aerial": {
+            "scenes": 110,
+            "positive_scenes": 88,
+            "negative_scenes": 22,
+            "true_alerts": 5,
+            "missed_positive_scenes": 83,
+            "false_alerts": 0,
+            "correct_negative_scenes": 22,
+            "sensitivity": 0.056818181818181816,
+            "false_alert_rate": 0.0
+          },
+          "uav": {
+            "scenes": 53,
+            "positive_scenes": 53,
+            "negative_scenes": 0,
+            "true_alerts": 14,
+            "missed_positive_scenes": 39,
+            "false_alerts": 0,
+            "correct_negative_scenes": 0,
+            "sensitivity": 0.2641509433962264,
+            "false_alert_rate": null
+          },
+          "clean_water": {
+            "scenes": 510,
+            "positive_scenes": 0,
+            "negative_scenes": 510,
+            "true_alerts": 0,
+            "missed_positive_scenes": 0,
+            "false_alerts": 26,
+            "correct_negative_scenes": 484,
+            "sensitivity": null,
+            "false_alert_rate": 0.050980392156862744
+          }
+        }
+      }
+    },
+    "DeepLabV3+": {
+      "checkpoint_sha256": "4a303706bbb9b90f4a1ba807b12b517771f4ad21380a87663d0bf4a959b64414",
+      "pixel_threshold": 0.3,
+      "confirmation_threshold": 0.63,
+      "validation_target_met": true,
+      "validation": {
+        "pooled": {
+          "scenes": 741,
+          "positive_scenes": 479,
+          "negative_scenes": 262,
+          "true_alerts": 189,
+          "missed_positive_scenes": 290,
+          "false_alerts": 13,
+          "correct_negative_scenes": 249,
+          "sensitivity": 0.3945720250521921,
+          "false_alert_rate": 0.04961832061068702
+        },
+        "by_source": {
+          "deep_sar": {
+            "scenes": 150,
+            "positive_scenes": 146,
+            "negative_scenes": 4,
+            "true_alerts": 104,
+            "missed_positive_scenes": 42,
+            "false_alerts": 0,
+            "correct_negative_scenes": 4,
+            "sensitivity": 0.7123287671232876,
+            "false_alert_rate": 0.0
+          },
+          "aerial": {
+            "scenes": 250,
+            "positive_scenes": 192,
+            "negative_scenes": 58,
+            "true_alerts": 19,
+            "missed_positive_scenes": 173,
+            "false_alerts": 9,
+            "correct_negative_scenes": 49,
+            "sensitivity": 0.09895833333333333,
+            "false_alert_rate": 0.15517241379310345
+          },
+          "uav": {
+            "scenes": 141,
+            "positive_scenes": 141,
+            "negative_scenes": 0,
+            "true_alerts": 66,
+            "missed_positive_scenes": 75,
+            "false_alerts": 0,
+            "correct_negative_scenes": 0,
+            "sensitivity": 0.46808510638297873,
+            "false_alert_rate": null
+          },
+          "clean_water": {
+            "scenes": 200,
+            "positive_scenes": 0,
+            "negative_scenes": 200,
+            "true_alerts": 0,
+            "missed_positive_scenes": 0,
+            "false_alerts": 4,
+            "correct_negative_scenes": 196,
+            "sensitivity": null,
+            "false_alert_rate": 0.02
+          }
+        }
+      },
+      "test": {
+        "pooled": {
+          "scenes": 2288,
+          "positive_scenes": 1680,
+          "negative_scenes": 608,
+          "true_alerts": 1101,
+          "missed_positive_scenes": 579,
+          "false_alerts": 22,
+          "correct_negative_scenes": 586,
+          "sensitivity": 0.6553571428571429,
+          "false_alert_rate": 0.03618421052631579
+        },
+        "by_source": {
+          "deep_sar": {
+            "scenes": 1615,
+            "positive_scenes": 1539,
+            "negative_scenes": 76,
+            "true_alerts": 1061,
+            "missed_positive_scenes": 478,
+            "false_alerts": 0,
+            "correct_negative_scenes": 76,
+            "sensitivity": 0.6894087069525666,
+            "false_alert_rate": 0.0
+          },
+          "aerial": {
+            "scenes": 110,
+            "positive_scenes": 88,
+            "negative_scenes": 22,
+            "true_alerts": 15,
+            "missed_positive_scenes": 73,
+            "false_alerts": 4,
+            "correct_negative_scenes": 18,
+            "sensitivity": 0.17045454545454544,
+            "false_alert_rate": 0.18181818181818182
+          },
+          "uav": {
+            "scenes": 53,
+            "positive_scenes": 53,
+            "negative_scenes": 0,
+            "true_alerts": 25,
+            "missed_positive_scenes": 28,
+            "false_alerts": 0,
+            "correct_negative_scenes": 0,
+            "sensitivity": 0.4716981132075472,
+            "false_alert_rate": null
+          },
+          "clean_water": {
+            "scenes": 510,
+            "positive_scenes": 0,
+            "negative_scenes": 510,
+            "true_alerts": 0,
+            "missed_positive_scenes": 0,
+            "false_alerts": 18,
+            "correct_negative_scenes": 492,
+            "sensitivity": null,
+            "false_alert_rate": 0.03529411764705882
+          }
+        }
+      }
+    },
+    "Hybrid CNN-Transformer": {
+      "checkpoint_sha256": "096ac40aa0c5ca1ab403b0bdefcb5b59943f3c75cdb1e518636e72dff7bb856e",
+      "pixel_threshold": 0.5,
+      "confirmation_threshold": 0.81,
+      "validation_target_met": true,
+      "validation": {
+        "pooled": {
+          "scenes": 741,
+          "positive_scenes": 479,
+          "negative_scenes": 262,
+          "true_alerts": 161,
+          "missed_positive_scenes": 318,
+          "false_alerts": 13,
+          "correct_negative_scenes": 249,
+          "sensitivity": 0.33611691022964507,
+          "false_alert_rate": 0.04961832061068702
+        },
+        "by_source": {
+          "deep_sar": {
+            "scenes": 150,
+            "positive_scenes": 146,
+            "negative_scenes": 4,
+            "true_alerts": 96,
+            "missed_positive_scenes": 50,
+            "false_alerts": 0,
+            "correct_negative_scenes": 4,
+            "sensitivity": 0.6575342465753424,
+            "false_alert_rate": 0.0
+          },
+          "aerial": {
+            "scenes": 250,
+            "positive_scenes": 192,
+            "negative_scenes": 58,
+            "true_alerts": 20,
+            "missed_positive_scenes": 172,
+            "false_alerts": 10,
+            "correct_negative_scenes": 48,
+            "sensitivity": 0.10416666666666667,
+            "false_alert_rate": 0.1724137931034483
+          },
+          "uav": {
+            "scenes": 141,
+            "positive_scenes": 141,
+            "negative_scenes": 0,
+            "true_alerts": 45,
+            "missed_positive_scenes": 96,
+            "false_alerts": 0,
+            "correct_negative_scenes": 0,
+            "sensitivity": 0.3191489361702128,
+            "false_alert_rate": null
+          },
+          "clean_water": {
+            "scenes": 200,
+            "positive_scenes": 0,
+            "negative_scenes": 200,
+            "true_alerts": 0,
+            "missed_positive_scenes": 0,
+            "false_alerts": 3,
+            "correct_negative_scenes": 197,
+            "sensitivity": null,
+            "false_alert_rate": 0.015
+          }
+        }
+      },
+      "test": {
+        "pooled": {
+          "scenes": 2288,
+          "positive_scenes": 1680,
+          "negative_scenes": 608,
+          "true_alerts": 983,
+          "missed_positive_scenes": 697,
+          "false_alerts": 16,
+          "correct_negative_scenes": 592,
+          "sensitivity": 0.5851190476190476,
+          "false_alert_rate": 0.02631578947368421
+        },
+        "by_source": {
+          "deep_sar": {
+            "scenes": 1615,
+            "positive_scenes": 1539,
+            "negative_scenes": 76,
+            "true_alerts": 954,
+            "missed_positive_scenes": 585,
+            "false_alerts": 0,
+            "correct_negative_scenes": 76,
+            "sensitivity": 0.6198830409356725,
+            "false_alert_rate": 0.0
+          },
+          "aerial": {
+            "scenes": 110,
+            "positive_scenes": 88,
+            "negative_scenes": 22,
+            "true_alerts": 15,
+            "missed_positive_scenes": 73,
+            "false_alerts": 3,
+            "correct_negative_scenes": 19,
+            "sensitivity": 0.17045454545454544,
+            "false_alert_rate": 0.13636363636363635
+          },
+          "uav": {
+            "scenes": 53,
+            "positive_scenes": 53,
+            "negative_scenes": 0,
+            "true_alerts": 14,
+            "missed_positive_scenes": 39,
+            "false_alerts": 0,
+            "correct_negative_scenes": 0,
+            "sensitivity": 0.2641509433962264,
+            "false_alert_rate": null
+          },
+          "clean_water": {
+            "scenes": 510,
+            "positive_scenes": 0,
+            "negative_scenes": 510,
+            "true_alerts": 0,
+            "missed_positive_scenes": 0,
+            "false_alerts": 13,
+            "correct_negative_scenes": 497,
+            "sensitivity": null,
+            "false_alert_rate": 0.025490196078431372
+          }
+        }
+      }
+    }
+  }
+}

@@ -24,6 +24,8 @@ import torch
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, Dataset
 
+from image_input import to_display_rgb
+
 
 IMAGE_SUFFIXES = {".bmp", ".jpeg", ".jpg", ".png", ".tif", ".tiff", ".webp"}
 MAX_ARCHIVE_FILES = 12_000
@@ -294,7 +296,7 @@ class PairedSegmentationDataset(Dataset):
     def __getitem__(self, index):
         image_path, mask_path = self.pairs[index]
         with Image.open(image_path) as image:
-            image = ImageOps.exif_transpose(image).convert("RGB")
+            image = to_display_rgb(ImageOps.exif_transpose(image))
             image = image.resize(
                 (self.target_size, self.target_size), Image.Resampling.BILINEAR
             )
@@ -410,13 +412,17 @@ def robust_segmentation_loss(
     clean_penalty: float = 0.35,
     boundary_weight: float = 0.10,
     smooth: float = 1.0,
+    hard_negative_fraction: float = 0.03,
 ):
     """Class-aware BCE + focal Tversky + boundary and clean-water penalties.
 
     The loss gives false negatives more weight than false positives, while the
     clean-image top-k term suppresses isolated high-confidence false alarms.
     """
-    prediction = prediction.clamp(1e-6, 1.0 - 1e-6)
+    if not 0 < hard_negative_fraction <= 1:
+        raise ValueError("hard_negative_fraction must be in (0, 1]")
+    # Half precision rounds 1 - 1e-6 up to 1, making log(1 - p) infinite.
+    prediction = prediction.float().clamp(1e-6, 1.0 - 1e-6)
     target = target.float()
     positive = target.sum()
     negative = target.numel() - positive
@@ -434,7 +440,7 @@ def robust_segmentation_loss(
     tversky = (true_positive + smooth) / (
         true_positive + 0.30 * false_positive + 0.70 * false_negative + smooth
     )
-    focal_tversky = torch.pow(1.0 - tversky, 0.75).mean()
+    focal_tversky = torch.pow((1.0 - tversky).clamp_min(1e-7), 0.75).mean()
 
     boundary = prediction.new_tensor(0.0)
     if boundary_weight > 0:
@@ -450,7 +456,7 @@ def robust_segmentation_loss(
     clean_rows = target_flat.sum(1) == 0
     if clean_penalty > 0 and bool(clean_rows.any()):
         clean_prob = pred_flat[clean_rows]
-        top_count = max(1, int(0.03 * clean_prob.shape[1]))
+        top_count = max(1, int(hard_negative_fraction * clean_prob.shape[1]))
         clean_peak = clean_prob.topk(top_count, dim=1).values.square().mean()
 
     return (
@@ -570,14 +576,21 @@ def train_candidate(
         weight_decay=config.weight_decay,
     )
     steps_per_epoch = max(1, len(train_loader))
-    scheduler = torch.optim.lr_scheduler.OneCycleLR(
-        optimizer,
-        max_lr=config.learning_rate,
-        epochs=config.epochs,
-        steps_per_epoch=steps_per_epoch,
-        pct_start=0.20,
-        anneal_strategy="cos",
-    )
+    total_steps = config.epochs * steps_per_epoch
+    # A OneCycle warm-up ending at step zero has no valid interval. Tiny
+    # uploaded datasets can have five or fewer optimizer steps in total.
+    if total_steps <= 5:
+        scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=total_steps
+        )
+    else:
+        scheduler = torch.optim.lr_scheduler.OneCycleLR(
+            optimizer,
+            max_lr=config.learning_rate,
+            total_steps=total_steps,
+            pct_start=0.20,
+            anneal_strategy="cos",
+        )
     amp_enabled = bool(config.use_amp and device.type == "cuda")
     scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
 
@@ -729,7 +742,7 @@ def write_candidate_checkpoint(payload: bytes, directory: str | Path, model_name
     return final_path, digest
 
 
-def load_verified_checkpoint(path, model_factory, expected_sha256=None):
+def load_verified_checkpoint(path, model_factory, expected_sha256=None, *, model_from_state=None):
     """Strictly reload a checkpoint and smoke-test its inference output."""
     path = Path(path)
     payload = path.read_bytes()
@@ -741,7 +754,7 @@ def load_verified_checkpoint(path, model_factory, expected_sha256=None):
         raise ValueError("Checkpoint does not contain a model state dictionary.")
     if any(not bool(torch.isfinite(value).all()) for value in state.values() if torch.is_tensor(value)):
         raise ValueError("Checkpoint contains non-finite model parameters.")
-    model = model_factory().cpu().eval()
+    model = (model_from_state(state) if model_from_state else model_factory()).cpu().eval()
     model.load_state_dict(state, strict=True)
     with torch.inference_mode():
         output = model(torch.zeros(1, 3, 64, 64))

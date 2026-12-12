@@ -1,0 +1,140 @@
+:root {
+    --surface: #10232c;
+    --line: #28434a;
+    --muted: #acc3c6;
+    --seafoam: #88e5ca;
+    --text: #edf5f2;
+}
+
+[data-testid="stMainBlockContainer"] {
+    max-width: 76rem;
+    padding: 3.2rem clamp(1.2rem, 3.8vw, 4rem) 2rem;
+}
+[data-testid="stSidebar"] {
+    background: #0c2027;
+    border-right: 1px solid var(--line);
+}
+[data-testid="stSidebarUserContent"] { padding-top: 1.65rem; }
+.wordmark {
+    display: flex;
+    align-items: center;
+    gap: .75rem;
+    color: var(--text);
+    font-size: 1.55rem;
+    font-weight: 720;
+    letter-spacing: -.05em;
+}
+.brand-symbol {
+    position: relative;
+    width: 2rem;
+    height: 2rem;
+    border: 2px solid var(--seafoam);
+    border-radius: 50%;
+    background: repeating-radial-gradient(circle at center, transparent 0 4px, #66bfaa 5px 6px);
+}
+.brand-symbol::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    width: 50%;
+    border-top: 2px solid var(--seafoam);
+    transform: rotate(-42deg);
+    transform-origin: left center;
+}
+[data-testid="stSidebar"] [role="radiogroup"] { gap: .18rem; }
+[data-testid="stSidebar"] [role="radiogroup"] label {
+    width: 100%;
+    margin: 0;
+    padding: .48rem .7rem;
+    border: 1px solid transparent;
+    border-radius: .5rem;
+    color: #b6c8c9;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label div:has(+ [data-testid="stMarkdownContainer"]) {
+    display: none;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:has(input:checked) {
+    background: #183c3f;
+    color: #b8f5de;
+    border-color: #315958;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:focus-within {
+    outline: 2px solid var(--seafoam);
+    outline-offset: 2px;
+}
+[data-testid="stSidebar"] [role="radiogroup"] label:hover { background: #143139; }
+[data-testid="stSidebar"] [role="radiogroup"] label p { font-size: .92rem; }
+.page-heading {
+    border-bottom: 1px solid var(--line);
+    padding: .5rem 0 1.35rem;
+    margin-bottom: .35rem;
+}
+.page-heading h1, .hero h1 {
+    font-family: "Instrument Serif", Georgia, serif;
+    font-weight: 500;
+    letter-spacing: -.045em;
+    line-height: 1.06;
+}
+.page-heading h1 { font-size: clamp(2.4rem, 4.5vw, 3.5rem); margin: 0 0 .45rem; }
+.page-heading p, .hero p { color: #c9dcda; max-width: 64ch; margin: 0; line-height: 1.5; }
+.hero {
+    position: relative;
+    isolation: isolate;
+    overflow: hidden;
+    display: flex;
+    align-items: flex-end;
+    min-height: clamp(12rem, 16vw, 16rem);
+    padding: clamp(1.35rem, 3.2vw, 2.7rem);
+    background-color: #173a42;
+    background-image: linear-gradient(90deg, rgba(5,25,32,.98) 0%, rgba(5,25,32,.86) 45%, rgba(5,25,32,.08) 100%), var(--coastal-image);
+    background-size: cover;
+    background-position: center;
+    border: 1px solid #33535b;
+    border-radius: .85rem;
+    margin-bottom: .65rem;
+}
+.hero h1 { color: #f7fbef; font-size: clamp(2.6rem, 5vw, 4.4rem); margin: 0 0 .5rem; }
+.hero p { max-width: 41ch; color: #e0ebe6; font-size: 1.02rem; }
+h2, h3 { letter-spacing: -.025em; }
+[data-testid="stMetric"] {
+    padding: .85rem 1rem;
+    border: 1px solid var(--line);
+    border-radius: .6rem;
+    background: var(--surface);
+}
+[data-testid="stMetricValue"] { font-variant-numeric: tabular-nums; }
+[data-testid="stFileUploaderDropzone"] {
+    padding: 1.2rem;
+    border: 1px dashed #53877e;
+    border-radius: .6rem;
+    background: #10272e;
+}
+.alert-danger, .alert-warn, .alert-ok {
+    margin: .4rem 0;
+    padding: 1.1rem 1.35rem;
+    border: 1px solid var(--line);
+    border-left: 4px solid;
+    border-radius: .55rem;
+}
+.alert-danger { border-left-color: #ff887b; background: #321f23; color: #ffdfdc; }
+.alert-warn { border-left-color: #eebb64; background: #302921; color: #ffebc9; }
+.alert-ok { border-left-color: #79dabe; background: #112d2b; color: #d3f5e6; }
+.source-tag { display: inline-block; color: #bdd9f0; margin-right: .4rem; }
+.footer {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: .4rem 1rem;
+    margin-top: 2.5rem;
+    padding-top: 1rem;
+    border-top: 1px solid var(--line);
+    color: var(--muted);
+    font-size: .8rem;
+}
+@media (max-width: 700px) {
+    [data-testid="stMainBlockContainer"] { padding: 3.5rem 1rem 1.5rem; }
+    .hero {
+        background-image: linear-gradient(90deg, rgba(5,25,32,.94), rgba(5,25,32,.65)), var(--coastal-image);
+    }
+}

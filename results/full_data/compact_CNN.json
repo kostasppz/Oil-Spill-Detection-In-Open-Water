@@ -1,0 +1,290 @@
+{
+  "model": "CNN",
+  "profile": "compact",
+  "best_epoch": 1,
+  "selection": "fallback-calmest",
+  "best_val": {
+    "epoch": 1,
+    "train_loss": 0.8418374596823452,
+    "oil_iou": 0.37646711131318367,
+    "oil_recall": 0.5890698483605695,
+    "oil_dice": 0.5470048767878293,
+    "clean_mean_max": 0.493404400870204,
+    "clean_p95_max": 0.7546929866075514,
+    "clean_frac_high": 0.015,
+    "user_max": 0.4789651036262512
+  },
+  "oil_test_iou": 0.41884111137624097,
+  "oil_test_recall": 0.6461811344226701,
+  "oil_test_dice": 0.5903988938831571,
+  "train_time": 364.6017861366272,
+  "num_parameters": 5625,
+  "lr": 0.002,
+  "weight_decay": 0.0001,
+  "lambda_clean": 0.5,
+  "topk_frac": 0.03,
+  "target_size": 64,
+  "batch_size": 32,
+  "amp": false,
+  "epochs_completed": 4,
+  "best_threshold": 0.5,
+  "confirmation_threshold": 0.5,
+  "checkpoint_sha256": "a391c9ac22d3dced64d8736bfa6717cbe4f5e52aaa1e8883ed14c475277b1556",
+  "checkpoint_reload_verified": true,
+  "quality_gate": {
+    "passed": true,
+    "checks": {
+      "validation_iou": true,
+      "validation_recall": true,
+      "test_iou": true,
+      "test_recall": true
+    }
+  },
+  "protocol": "validation-selected-source-holdouts-v4",
+  "seed": 42,
+  "training_data": {
+    "max_train": null,
+    "n_oil": 14923,
+    "training_samples": 16997,
+    "full_corpus": true,
+    "oil_train_sources": {
+      "deep_sar": 6305,
+      "kaggle": 752,
+      "uav": 7866
+    },
+    "deep_sar_source": "bitsandlayers/sar-oil-spill-segmentation-dataset-sos/versions/1",
+    "aerial_source": "sanikakulk/oil-spill/versions/1",
+    "uav_source": "youssefahmedd03/oil-spill/versions/1",
+    "clean_water_source": "puneet6060/intel-image-classification/versions/2",
+    "deep_sar_domains": {
+      "palsar_train": 3101,
+      "sentinel_train": 3354,
+      "palsar_holdout": 776,
+      "sentinel_holdout": 839
+    },
+    "n_real_neg": 2074,
+    "n_synth_neg": 0,
+    "development_training_views": 0,
+    "development_cases": 1,
+    "uav_lineage_isolation": {
+      "train": 1508,
+      "validation": 40,
+      "test_duplicates": 2
+    },
+    "neg_frac": 0.12202153321174325,
+    "synth_frac": 0.0,
+    "test_source_counts": {
+      "deep_sar": 1615,
+      "aerial": 110,
+      "uav": 53,
+      "clean_water": 510
+    },
+    "oil_val": 541,
+    "oil_val_sources": {
+      "deep_sar": 150,
+      "uav": 141,
+      "kaggle": 250
+    },
+    "clean_val": 200,
+    "oil_test": 1778,
+    "clean_train_available": 2274,
+    "clean_holdout_available": 510,
+    "preflight": {
+      "status": "passed",
+      "selected": {
+        "train": {
+          "samples": 16997,
+          "positive_masks": 14487,
+          "clean_masks": 2510
+        },
+        "oil_validation": {
+          "samples": 541,
+          "positive_masks": 473,
+          "clean_masks": 68
+        },
+        "clean_validation": {
+          "samples": 200,
+          "positive_masks": 0,
+          "clean_masks": 200
+        },
+        "oil_test": {
+          "samples": 1778,
+          "positive_masks": 1678,
+          "clean_masks": 100
+        }
+      },
+      "aerial_train": {
+        "pairs": 1002,
+        "positive_masks": 780,
+        "clean_masks": 222
+      },
+      "aerial_test": {
+        "pairs": 110,
+        "positive_masks": 88,
+        "clean_masks": 22
+      },
+      "uav_train": {
+        "pairs": 9374,
+        "positive_masks": 9285,
+        "clean_masks": 89,
+        "polygons": 43488,
+        "boundary_clipped_polygons": 1446
+      },
+      "uav_validation": {
+        "pairs": 181,
+        "positive_masks": 181,
+        "clean_masks": 0,
+        "polygons": 419,
+        "boundary_clipped_polygons": 80
+      },
+      "uav_test": {
+        "pairs": 56,
+        "positive_masks": 56,
+        "clean_masks": 0,
+        "polygons": 210,
+        "boundary_clipped_polygons": 30
+      },
+      "clean_train": {
+        "images": 2274,
+        "mask_policy": "all-zero"
+      },
+      "clean_holdout": {
+        "images": 510,
+        "mask_policy": "all-zero"
+      }
+    }
+  },
+  "test_by_source": {
+    "deep_sar": {
+      "images": 1615,
+      "accuracy": 0.7740462642704992,
+      "iou": 0.42957920631490376,
+      "dice": 0.6009869259671887,
+      "precision": 0.5576784260723718,
+      "recall": 0.6515883334278427,
+      "specificity": 0.8173301475230759,
+      "f1_score": 0.6009868762687194,
+      "f2_score": 0.6303585447862508,
+      "clean_image_fpr": 0.038461538461538464,
+      "selection_score": 0.5796458630634089,
+      "threshold": 0.5
+    },
+    "aerial": {
+      "images": 110,
+      "accuracy": 0.8811700994316226,
+      "iou": 0.024061246810018116,
+      "dice": 0.04699181203266822,
+      "precision": 0.025673940949885878,
+      "recall": 0.2769618128351456,
+      "specificity": 0.887629712378164,
+      "f1_score": 0.046991796505074714,
+      "f2_score": 0.09364621955142065,
+      "clean_image_fpr": 0.5,
+      "selection_score": 0.11980680024800627,
+      "threshold": 0.5
+    },
+    "uav": {
+      "images": 53,
+      "accuracy": 0.6154508770633957,
+      "iou": 0.3699356961716807,
+      "dice": 0.5400774608698425,
+      "precision": 0.5218525419211905,
+      "recall": 0.5596214006798351,
+      "specificity": 0.653209989034414,
+      "f1_score": 0.5400774109305321,
+      "f2_score": 0.551636487671299,
+      "clean_image_fpr": null,
+      "selection_score": 0.4760221171259571,
+      "threshold": 0.5
+    },
+    "clean_water": {
+      "images": 510,
+      "accuracy": 0.8705006318933407,
+      "iou": 0.0,
+      "dice": 0.0,
+      "precision": 0.0,
+      "recall": 0.0,
+      "specificity": 0.8705006318933407,
+      "f1_score": 0.0,
+      "f2_score": 0.0,
+      "clean_image_fpr": 0.3941176470588235,
+      "selection_score": 0.09088235294117648,
+      "threshold": 0.5
+    }
+  },
+  "cpu_bf16": true,
+  "initialization": "scratch",
+  "calibrated_validation": {
+    "accuracy": 0.8192183150935964,
+    "iou": 0.32352081784520126,
+    "dice": 0.4888790769032546,
+    "precision": 0.4178157222649689,
+    "recall": 0.5890698483605695,
+    "specificity": 0.858807547367953,
+    "f1_score": 0.48887902834962527,
+    "f2_score": 0.5444389429792319,
+    "clean_image_fpr": 0.4253731343283582,
+    "selection_score": 0.438508068816078,
+    "threshold": 0.5
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.8418374596823452,
+      "oil_iou": 0.37646711131318367,
+      "oil_recall": 0.5890698483605695,
+      "oil_dice": 0.5470048767878293,
+      "clean_mean_max": 0.493404400870204,
+      "clean_p95_max": 0.7546929866075514,
+      "clean_frac_high": 0.015,
+      "user_max": 0.4789651036262512
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.8075795666101351,
+      "oil_iou": 0.4065707922094902,
+      "oil_recall": 0.6413051530421826,
+      "oil_dice": 0.5781021395600497,
+      "clean_mean_max": 0.48458063654601574,
+      "clean_p95_max": 0.763497480750084,
+      "clean_frac_high": 0.02,
+      "user_max": 0.38165587186813354
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.7789183464261822,
+      "oil_iou": 0.4307456661611677,
+      "oil_recall": 0.7550312594702715,
+      "oil_dice": 0.6021275148320401,
+      "clean_mean_max": 0.5571535317599774,
+      "clean_p95_max": 0.8470831185579297,
+      "clean_frac_high": 0.08,
+      "user_max": 0.42850643396377563
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.7626515787657888,
+      "oil_iou": 0.41214517923584426,
+      "oil_recall": 0.5745995757241142,
+      "oil_dice": 0.5837150249082306,
+      "clean_mean_max": 0.4379367347806692,
+      "clean_p95_max": 0.8109524518251419,
+      "clean_frac_high": 0.06,
+      "user_max": 0.3218364715576172
+    }
+  ],
+  "test_metrics": {
+    "accuracy": 0.7759461890993988,
+    "iou": 0.41884111137624097,
+    "dice": 0.5903988938831571,
+    "precision": 0.543482239414333,
+    "recall": 0.6461811344226701,
+    "specificity": 0.8191763128152766,
+    "f1_score": 0.5903988442557555,
+    "f2_score": 0.6226493755272458,
+    "clean_image_fpr": 0.14,
+    "selection_score": 0.5563478371226565,
+    "threshold": 0.5,
+    "images": 1778
+  }
+}

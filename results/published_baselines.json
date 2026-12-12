@@ -1,0 +1,190 @@
+{
+  "checkpoint_commit": "a39ff2a3ec99efebfe47730dc69ef72287523f1d",
+  "protocol": "validation-selected-source-holdouts-v4",
+  "seed": 42,
+  "target_size": 64,
+  "evaluation": "Validation-calibrated, single-pass native segmentation.",
+  "limitation": "The historical pipeline used samples from the Deep-SAR and Intel official test splits for validation. These measurements use the same test images and scoring rules as the new experiment. Prior exposure limits their interpretation as independent evidence for the historical models.",
+  "validation_images": {
+    "oil_sources": 541,
+    "clean_water": 200
+  },
+  "models": {
+    "CNN": {
+      "checkpoint_sha256": "da00e4103b3082f7a4e24f2d7685908e18d8824053ca144326e2f2205745d82c",
+      "calibrated_validation": {
+        "accuracy": 0.8661002340586759,
+        "iou": 0.4541608409922713,
+        "dice": 0.6246363238365943,
+        "precision": 0.5306491073067091,
+        "recall": 0.7590832051899119,
+        "specificity": 0.8845088816301033,
+        "f1_score": 0.6246362754050698,
+        "f2_score": 0.6989097719547074,
+        "clean_image_fpr": 0.31716417910447764,
+        "selection_score": 0.5741242138146115,
+        "threshold": 0.35
+      },
+      "oil_test": {
+        "accuracy": 0.8557910211174657,
+        "iou": 0.597305294510758,
+        "dice": 0.7478912097310838,
+        "precision": 0.6640436405612765,
+        "recall": 0.855973396135755,
+        "specificity": 0.8557302644320469,
+        "f1_score": 0.7478911605282516,
+        "f2_score": 0.8091966522271654,
+        "clean_image_fpr": 0.44,
+        "selection_score": 0.6658714755348868,
+        "threshold": 0.35,
+        "images": 1778
+      },
+      "test_by_source": {
+        "deep_sar": {
+          "images": 1615,
+          "accuracy": 0.8593161946110551,
+          "iou": 0.6151182752740588,
+          "dice": 0.761700594552041,
+          "precision": 0.6829644602547534,
+          "recall": 0.8609567163366475,
+          "specificity": 0.8587363371011544,
+          "f1_score": 0.7617005452165659,
+          "f2_score": 0.8183038858847479,
+          "clean_image_fpr": 0.3333333333333333,
+          "selection_score": 0.6939654976966911,
+          "threshold": 0.35
+        },
+        "aerial": {
+          "images": 110,
+          "accuracy": 0.8975541548293462,
+          "iou": 0.05932462450822449,
+          "dice": 0.11200461716023084,
+          "precision": 0.06165544118256946,
+          "recall": 0.6107847251235673,
+          "specificity": 0.9006200173172136,
+          "f1_score": 0.11200460050357423,
+          "f2_score": 0.21960527327814935,
+          "clean_image_fpr": 0.8181818181818182,
+          "selection_score": 0.13379688517419178,
+          "threshold": 0.35
+        },
+        "uav": {
+          "images": 53,
+          "accuracy": 0.6616947965798838,
+          "iou": 0.47903499251595766,
+          "dice": 0.6477669493148104,
+          "precision": 0.558485916074895,
+          "recall": 0.7710250496645913,
+          "specificity": 0.587751540516295,
+          "f1_score": 0.6477669005923066,
+          "f2_score": 0.7164910151106728,
+          "clean_image_fpr": null,
+          "selection_score": 0.5784520826241585,
+          "threshold": 0.35
+        },
+        "clean_water": {
+          "images": 510,
+          "accuracy": 0.9706605200673556,
+          "iou": 0.0,
+          "dice": 0.0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "specificity": 0.9706605200673556,
+          "f1_score": 0.0,
+          "f2_score": 0.0,
+          "clean_image_fpr": 0.16862745098039217,
+          "selection_score": 0.12470588235294117,
+          "threshold": 0.35
+        }
+      }
+    },
+    "Hybrid CNN-Transformer": {
+      "checkpoint_sha256": "d476f007a2cbf16fadfd93945c5a10de666766606ab7b0e13f4310443a83bdfe",
+      "calibrated_validation": {
+        "accuracy": 0.8278327560939336,
+        "iou": 0.36049975279145385,
+        "dice": 0.5299519563333778,
+        "precision": 0.4421477803527237,
+        "recall": 0.6612708069094853,
+        "specificity": 0.8564840862024227,
+        "f1_score": 0.5299519083051462,
+        "f2_score": 0.6016379038796456,
+        "clean_image_fpr": 0.20522388059701493,
+        "selection_score": 0.5100395606640507,
+        "threshold": 0.45
+      },
+      "oil_test": {
+        "accuracy": 0.824058232344969,
+        "iou": 0.5622086624893933,
+        "dice": 0.7197612918027338,
+        "precision": 0.5978343919886165,
+        "recall": 0.9041632278065272,
+        "specificity": 0.7973719347689923,
+        "f1_score": 0.7197612438824527,
+        "f2_score": 0.8201179284300563,
+        "clean_image_fpr": 0.61,
+        "selection_score": 0.6266456061952164,
+        "threshold": 0.45,
+        "images": 1778
+      },
+      "test_by_source": {
+        "deep_sar": {
+          "images": 1615,
+          "accuracy": 0.8297348164183311,
+          "iou": 0.5869230117540183,
+          "dice": 0.7396994150400469,
+          "precision": 0.6156452051584937,
+          "recall": 0.9263644015110021,
+          "specificity": 0.795580199799227,
+          "f1_score": 0.739699367070201,
+          "f2_score": 0.8414296304709877,
+          "clean_image_fpr": 0.5512820512820513,
+          "selection_score": 0.6552695688495471,
+          "threshold": 0.45
+        },
+        "aerial": {
+          "images": 110,
+          "accuracy": 0.8244051846589079,
+          "iou": 0.039364724738289704,
+          "dice": 0.07574766355131338,
+          "precision": 0.040106885716356844,
+          "recall": 0.6802349978875318,
+          "specificity": 0.8259465134118391,
+          "f1_score": 0.0757476530357107,
+          "f2_score": 0.1622654915181292,
+          "clean_image_fpr": 0.8181818181818182,
+          "selection_score": 0.10374801167321733,
+          "threshold": 0.45
+        },
+        "uav": {
+          "images": 53,
+          "accuracy": 0.6503629864383796,
+          "iou": 0.35571438272413103,
+          "dice": 0.524763013886995,
+          "precision": 0.5809948979583781,
+          "recall": 0.47845546091786534,
+          "specificity": 0.7666290868088781,
+          "f1_score": 0.5247629643550428,
+          "f2_score": 0.49596184486318673,
+          "clean_image_fpr": null,
+          "selection_score": 0.46643820008551257,
+          "threshold": 0.45
+        },
+        "clean_water": {
+          "images": 510,
+          "accuracy": 0.9603817210477482,
+          "iou": 0.0,
+          "dice": 0.0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "specificity": 0.9603817210477482,
+          "f1_score": 0.0,
+          "f2_score": 0.0,
+          "clean_image_fpr": 0.058823529411764705,
+          "selection_score": 0.1411764705882353,
+          "threshold": 0.45
+        }
+      }
+    }
+  }
+}

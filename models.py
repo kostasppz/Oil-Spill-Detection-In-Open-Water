@@ -292,13 +292,97 @@ class HybridCNNTransformer(nn.Module):
         return self.sigmoid(self.final_conv(d1))
 
 
-def get_model(model_name):
+class ConvBlock(nn.Sequential):
+    """Convolution, batch normalization and activation on a spatial grid."""
+
+    def __init__(self, in_channels, out_channels, *, kernel=3, dilation=1):
+        super().__init__(
+            nn.Conv2d(in_channels, out_channels, kernel, dilation=dilation,
+                      padding=dilation * (kernel // 2), bias=False),
+            nn.BatchNorm2d(out_channels),
+            nn.ReLU(inplace=True),
+        )
+
+
+class CompactSegmenter(nn.Module):
+    """Two-resolution segmenter designed for the project's small RGB tiles.
+
+    Context is learned on a lower resolution grid. Local RGB and its contrast
+    against a 3x3 neighborhood carry full-resolution boundary information
+    directly to the decoder. All weights, including both branches, are trained.
+    """
+
+    def __init__(self, family):
+        super().__init__()
+        self.stem = ConvBlock(3, 8)
+        self.encoder = ConvBlock(8, 16)
+        self.family = family
+        if family == "DeepLabV3+":
+            self.residual = BasicBlock(16, 16)
+            self.atrous = nn.ModuleList(
+                ConvBlock(16, 8, dilation=rate) for rate in (1, 2, 3)
+            )
+            # Combine local atrous responses with image-level context.
+            self.context = ConvBlock(40, 16, kernel=1)
+        elif family == "Hybrid CNN-Transformer":
+            self.position = ConvBlock(16, 16)
+            layer = nn.TransformerEncoderLayer(
+                d_model=16, nhead=2, dim_feedforward=32, dropout=0.1,
+                batch_first=True,
+            )
+            self.context = nn.TransformerEncoder(layer, num_layers=1)
+        else:
+            self.context = ConvBlock(16, 16)
+        self.decoder = ConvBlock(24, 8)
+        self.pixel_head = nn.Sequential(
+            nn.Conv2d(14, 8, 1),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(8, 1, 1),
+        )
+
+    def forward(self, image):
+        fine = self.stem(F.avg_pool2d(image, 4))
+        coarse = self.encoder(F.avg_pool2d(fine, 2))
+        if self.family == "DeepLabV3+":
+            coarse = self.residual(coarse)
+            pooled = coarse.mean(dim=(2, 3), keepdim=True).expand_as(coarse)
+            features = [branch(coarse) for branch in self.atrous]
+            coarse = self.context(torch.cat([*features, pooled], dim=1))
+        elif self.family == "Hybrid CNN-Transformer":
+            features = coarse + self.position(coarse)
+            tokens = features.flatten(2).transpose(1, 2)
+            coarse = self.context(tokens).transpose(1, 2).reshape_as(coarse)
+        else:
+            coarse = self.context(coarse)
+        coarse = F.interpolate(coarse, size=fine.shape[-2:], mode="bilinear",
+                               align_corners=False)
+        decoded = self.decoder(torch.cat([fine, coarse], dim=1))
+        context = F.interpolate(decoded, size=image.shape[-2:], mode="bilinear",
+                                align_corners=False)
+        contrast = image - F.avg_pool2d(image, 3, stride=1, padding=1,
+                                        count_include_pad=False)
+        return torch.sigmoid(self.pixel_head(torch.cat([image, contrast, context], dim=1)))
+
+
+def get_model_for_checkpoint(model_name, state_dict):
+    """Construct the matching network; callers then load the weights strictly."""
+    profile = "compact" if "pixel_head.0.weight" in state_dict else "original"
+    return get_model(model_name, profile=profile)
+
+
+def get_model(model_name, profile="original"):
     models = {
         "CNN": SegmentationCNN,
         "DeepLabV3+": DeepLabV3Plus,
         "Hybrid CNN-Transformer": HybridCNNTransformer,
     }
-    return models[model_name]()
+    if model_name not in models:
+        raise ValueError(f"Unknown model: {model_name}")
+    if profile == "compact":
+        return CompactSegmenter(model_name)
+    if profile == "original":
+        return models[model_name]()
+    raise ValueError(f"Unknown model profile: {profile}")
 
 
 def count_parameters(model):

@@ -50,7 +50,7 @@ def _write_aerial_pair(image_dir, mask_dir, name="sample", mask_value=255):
     image_dir.mkdir(parents=True, exist_ok=True)
     mask_dir.mkdir(parents=True, exist_ok=True)
     Image.new("RGB", (12, 12), 80).save(image_dir / f"{name}.jpg")
-    Image.new("L", (12, 12), mask_value).save(mask_dir / f"{name}.png")
+    Image.new("RGB", (12, 12), (0, mask_value, mask_value)).save(mask_dir / f"{name}.png")
 
 
 def test_resolve_versioned_deep_sar_layout(tmp_path):
@@ -394,6 +394,19 @@ def test_balanced_loader_runs_complete_preflight_and_preserves_mix(
     )
 
     assert len(result["train"].dataset) == 12
+    full = dataset.get_balanced_data_loaders(
+        max_train=None, batch_size=2, target_size=8, synth_frac=0,
+        max_clean_val=1, oil_val_per_source=1, kg_val_holdout=1,
+    )
+    assert full["info"]["oil_train_sources"] == {"deep_sar": 3, "kaggle": 3, "uav": 3}
+    assert full["info"]["training_samples"] == 10
+    assert full["info"]["development_training_views"] == 0
+    assert {name: len(loader.dataset) for name, loader in full["val_by_source"].items()} == {
+        "deep_sar": 1, "aerial": 1, "uav": 2, "clean_water": 1,
+    }
+    assert {name: len(loader.dataset) for name, loader in full["test_by_source"].items()} == {
+        "deep_sar": 4, "aerial": 2, "uav": 1, "clean_water": 2,
+    }
     assert result["info"]["n_real_neg"] == 3
     assert result["info"]["n_synth_neg"] == 3
     assert result["info"]["preflight"]["status"] == "passed"
@@ -402,3 +415,28 @@ def test_balanced_loader_runs_complete_preflight_and_preserves_mix(
         "positive_masks": 6,
         "clean_masks": 6,
     }
+
+
+def test_sentinel1_mask_selects_only_oil_and_inventory_agrees(tmp_path):
+    images, labels = tmp_path / "images", tmp_path / "labels"
+    _write_aerial_pair(images, labels, name="oil")
+    _write_aerial_pair(images, labels, name="lookalike")
+    Image.new("RGB", (12, 12), (255, 0, 0)).save(labels / "lookalike.png")
+    mask = Image.new("RGB", (12, 12))
+    for x, color in enumerate([(0, 255, 255), (0, 153, 0), (153, 76, 0), (255, 0, 0)]):
+        mask.paste(color, (x, 0, x + 1, 12))
+    mask.save(labels / "oil.png")
+    source = dataset.KaggleOilSpillDataset(images, labels, target_size=12)
+    assert source.mask_flags == (False, True)
+    assert source[0][1].sum() == 0
+    assert source[1][1].sum() == 12
+    assert torch.all(source[1][1][0, :, 0] == 1)
+
+
+def test_soft_sos_mask_uses_midpoint_and_preserves_binary_legacy():
+    mask = Image.new("L", (4, 1))
+    mask.putdata([0, 1, 127, 128])
+    assert list(dataset._oil_mask(mask).tobytes()) == [0, 0, 0, 255]
+    binary = Image.new("L", (2, 1))
+    binary.putdata([0, 1])
+    assert list(dataset._oil_mask(binary).tobytes()) == [0, 255]
